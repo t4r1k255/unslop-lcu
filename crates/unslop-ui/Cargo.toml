@@ -1,0 +1,20 @@
+[package]
+name = "unslop-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unslop-lcu"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel.workspace = true
+eframe.workspace = true
+env_logger.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unslop-data.workspace = true
+unslop-lcu.workspace = true
+unslop-proto.workspace = true
