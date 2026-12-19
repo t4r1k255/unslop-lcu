@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==> Building standalone Windows binary (x86_64-pc-windows-gnu) via cargo-zigbuild..."
-cargo zigbuild --release --target x86_64-pc-windows-gnu -p unslop-ui
+cargo zigbuild --release --offline --target x86_64-pc-windows-gnu -p unslop-ui
 
 EXE_PATH="$ROOT_DIR/target/x86_64-pc-windows-gnu/release/unslop-lcu.exe"
 if [[ ! -f "$EXE_PATH" ]]; then
