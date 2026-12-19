@@ -1,0 +1,9 @@
+/target/
+*.lockfile
+mock-lockfile*
+.cache/
+atlas.rgba
+atlas.json
+*.log
+.DS_Store
+Thumbs.db
