@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Fixed deterministic settle/debounce delay between automatic or chained LCU
+/// API mutations so `LeagueClient.exe` is never hit with 0 ms request bursts.
+pub const API_SETTLE_DELAY: Duration = Duration::from_millis(300);
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use log::{debug, warn};
@@ -448,13 +452,34 @@ fn parse_patcher_value(val: &Value) -> Option<PatcherStatusDto> {
 
 struct RestClient {
     agent: ureq::Agent,
+    last_mutation_at: Option<Instant>,
 }
 
 impl RestClient {
     fn new() -> Self {
         Self {
             agent: build_loopback_agent(),
+            last_mutation_at: None,
         }
+    }
+
+    fn record_mutation(&mut self) {
+        self.last_mutation_at = Some(Instant::now());
+    }
+
+    fn pace_followup(&mut self, ctx: &WorkerCtx) {
+        if let Some(last) = self.last_mutation_at {
+            let elapsed = last.elapsed();
+            if elapsed < API_SETTLE_DELAY {
+                ctx.sleep_interruptible(API_SETTLE_DELAY - elapsed);
+            }
+        }
+        self.last_mutation_at = Some(Instant::now());
+    }
+
+    fn settle_delay(&mut self, ctx: &WorkerCtx) {
+        ctx.sleep_interruptible(API_SETTLE_DELAY);
+        self.last_mutation_at = Some(Instant::now());
     }
 
     fn url(&self, lockfile: &LockfileInfo, path: &str) -> Result<String, String> {
@@ -558,18 +583,18 @@ impl RestClient {
 }
 
 fn run_rest_worker(ctx: WorkerCtx, cmd_rx: Receiver<LcuCommand>) {
-    let client = RestClient::new();
+    let mut client = RestClient::new();
 
     while let Ok(cmd) = cmd_rx.recv() {
         if matches!(cmd, LcuCommand::Shutdown) {
             ctx.shutdown.store(true, Ordering::SeqCst);
             break;
         }
-        handle_command(&ctx, &client, cmd);
+        handle_command(&ctx, &mut client, cmd);
     }
 }
 
-fn handle_command(ctx: &WorkerCtx, client: &RestClient, cmd: LcuCommand) {
+fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
     // Commands that do not require an active connection.
     match cmd {
         LcuCommand::SetLockfilePath(path) => {
@@ -683,11 +708,16 @@ fn handle_command(ctx: &WorkerCtx, client: &RestClient, cmd: LcuCommand) {
             );
         }
         LcuCommand::AcceptReadyCheck => {
+            let auto_enabled = ctx.safety.lock().map(|s| s.auto_accept).unwrap_or(false);
+            if auto_enabled {
+                client.settle_delay(ctx);
+            }
             check_status(
                 ctx,
                 client.post_empty(&lockfile, "/lol-matchmaking/v1/ready-check/accept"),
                 "Maç kabulü",
             );
+            client.record_mutation();
         }
         LcuCommand::DeclineReadyCheck => {
             check_status(
@@ -711,8 +741,10 @@ fn handle_command(ctx: &WorkerCtx, client: &RestClient, cmd: LcuCommand) {
                 client.patch_json(&lockfile, &path, &body),
                 "Şampiyon seçimi",
             );
+            client.record_mutation();
         }
         LcuCommand::UpdateMySelection(dto) => {
+            client.pace_followup(ctx);
             check_status(
                 ctx,
                 client.patch_json(&lockfile, "/lol-champ-select/v1/session/my-selection", &dto),
@@ -774,7 +806,7 @@ fn check_status(ctx: &WorkerCtx, result: Result<u16, String>, label: &str) {
     }
 }
 
-fn execute_kill_ux(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+fn execute_kill_ux(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo) {
     let check = ctx
         .safety
         .lock()
@@ -789,6 +821,8 @@ fn execute_kill_ux(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo
     if let Ok(mut s) = ctx.safety.lock() {
         s.auto_kill_attempted = true;
     }
+
+    client.settle_delay(ctx);
 
     match client.post_empty(lockfile, "/riotclient/kill-ux") {
         Ok(status) if status < 400 => {
@@ -844,7 +878,7 @@ fn handle_exit(ctx: &WorkerCtx, client: &RestClient, action: ExitAction) {
     }
 }
 
-fn refresh_all(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo) {
     if let Ok(Some(login)) = client.get_json::<LoginSessionDto>(lockfile, "/lol-login/v1/session") {
         if let Ok(mut s) = ctx.safety.lock() {
             s.login = login.clone();
@@ -930,10 +964,11 @@ fn refresh_all(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
 /// 4. If no editable page existed, directly `POST /lol-perks/v1/pages`.
 fn push_rune_template(
     ctx: &WorkerCtx,
-    client: &RestClient,
+    client: &mut RestClient,
     lockfile: &LockfileInfo,
     template: &RuneTemplate,
 ) {
+    client.pace_followup(ctx);
     let pages = match client.get_json::<Vec<PerkPageDto>>(lockfile, "/lol-perks/v1/pages") {
         Ok(Some(list)) => list,
         Ok(None) => Vec::new(),
