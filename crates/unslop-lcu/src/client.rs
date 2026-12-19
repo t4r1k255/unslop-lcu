@@ -627,7 +627,8 @@ fn handle_command(ctx: &WorkerCtx, client: &RestClient, cmd: LcuCommand) {
                 Ok(status) if status < 400 => {
                     if let Ok(mut s) = ctx.safety.lock() {
                         s.ux_state = UxState::Running;
-                        s.auto_kill_attempted = false;
+                        // Keep UX open until user explicitly clicks KillUx or re-toggles AutoKillUx.
+                        s.auto_kill_attempted = true;
                     }
                     ctx.emit(LcuEvent::UxState(UxState::Running));
                     ctx.emit_toast(false, "Orijinal Riot UX yeniden başlatıldı.");

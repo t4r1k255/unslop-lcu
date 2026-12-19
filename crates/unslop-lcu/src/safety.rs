@@ -261,6 +261,20 @@ mod tests {
     }
 
     #[test]
+    fn manual_launch_ux_blocks_auto_re_kill() {
+        let mut s = SafetyState::default();
+        s.login.state = "SUCCEEDED".to_string();
+        s.patcher.is_up_to_date = true;
+        s.ux_state = UxState::Running;
+        assert!(s.should_auto_kill_ux());
+
+        // Simulate user clicking "Mağaza/Ganimet Aç" (LaunchUx).
+        s.ux_state = UxState::Running;
+        s.auto_kill_attempted = true;
+        assert!(!s.should_auto_kill_ux());
+    }
+
+    #[test]
     fn build_rune_page_payload_uses_unslop_name() {
         let tmpl = RuneTemplate::default();
         let payload = build_rune_page_payload(&tmpl);
