@@ -141,7 +141,7 @@ pub fn parse_wamp_event(text: &str) -> Result<Option<WampEvent>, ProtoError> {
     }
     let arr: Value =
         serde_json::from_str(trimmed).map_err(|e| ProtoError::InvalidWamp(e.to_string()))?;
-    let Some(items) = arr.as_array() else {
+    let Value::Array(mut items) = arr else {
         return Ok(None);
     };
     if items.len() < 3 {
@@ -153,7 +153,7 @@ pub fn parse_wamp_event(text: &str) -> Result<Option<WampEvent>, ProtoError> {
     if items[1].as_str() != Some("OnJsonApiEvent") {
         return Ok(None);
     }
-    let event: WampEvent = serde_json::from_value(items[2].clone())
+    let event: WampEvent = serde_json::from_value(items.swap_remove(2))
         .map_err(|e| ProtoError::InvalidWamp(e.to_string()))?;
     Ok(Some(event))
 }
@@ -248,7 +248,7 @@ pub struct PatcherStatusDto {
 impl PatcherStatusDto {
     /// Safe to kill UX only when the patcher is not actively downloading/updating.
     pub fn is_idle(&self) -> bool {
-        self.is_up_to_date || (self.is_stopped && !self.is_update_available)
+        !self.is_corrupted && !self.is_update_available && (self.is_up_to_date || self.is_stopped)
     }
 }
 
@@ -257,6 +257,9 @@ pub enum UxState {
     Unknown,
     Running,
     Killed,
+    Quit,
+    ShowMain,
+    MinimizeAll,
 }
 
 /// Safe 3-choice exit behavior when closing `unslop-lcu`.
@@ -278,11 +281,57 @@ pub enum ExitAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum QueueId {
     #[default]
-    SoloDuo = 420,
-    Flex = 440,
-    Aram = 450,
-    Quickplay = 490,
-    Custom = 0,
+    SoloDuo,
+    Flex,
+    Aram,
+    Quickplay,
+    Custom,
+    Other(i32),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QueueDto {
+    pub id: i32,
+    pub map_id: i32,
+    pub name: String,
+    pub game_mode: String,
+    pub queue_availability: String,
+    pub is_enabled: Option<bool>,
+    pub show_quick_play_slot_selection: bool,
+    pub game_select_category: String,
+    pub is_custom: bool,
+    pub is_visible: Option<bool>,
+    pub show_position_selector: Option<bool>,
+}
+
+impl QueueDto {
+    pub fn available(&self) -> bool {
+        self.is_enabled != Some(false) && self.queue_availability.eq_ignore_ascii_case("Available")
+    }
+
+    pub fn label(&self) -> String {
+        let map = match self.map_id {
+            11 => "Sihirdar Vadisi".to_owned(),
+            12 => "Sonsuz Uçurum".to_owned(),
+            21 => "Nexus Blitz".to_owned(),
+            22 => "TFT".to_owned(),
+            453 => "Classic Rift".to_owned(),
+            30 => "Arena".to_owned(),
+            id => format!("Harita {id}"),
+        };
+        let name = if self.name.trim().is_empty() {
+            &self.game_mode
+        } else {
+            &self.name
+        };
+        let bots = if self.game_select_category == "kVersusAI" {
+            "Bot · "
+        } else {
+            ""
+        };
+        format!("{map} · {bots}{name} (#{})", self.id)
+    }
 }
 
 impl QueueId {
@@ -294,7 +343,14 @@ impl QueueId {
     ];
 
     pub fn as_i32(self) -> i32 {
-        self as i32
+        match self {
+            Self::SoloDuo => 420,
+            Self::Flex => 440,
+            Self::Aram => 450,
+            Self::Quickplay => 490,
+            Self::Custom => 0,
+            Self::Other(id) => id,
+        }
     }
 
     pub fn from_i32(id: i32) -> Self {
@@ -303,7 +359,8 @@ impl QueueId {
             440 => QueueId::Flex,
             450 => QueueId::Aram,
             490 => QueueId::Quickplay,
-            _ => QueueId::Custom,
+            0 => QueueId::Custom,
+            _ => QueueId::Other(id),
         }
     }
 
@@ -314,6 +371,7 @@ impl QueueId {
             QueueId::Aram => "ARAM",
             QueueId::Quickplay => "Hızlı Oyun",
             QueueId::Custom => "Özel",
+            QueueId::Other(_) => "Diğer",
         }
     }
 
@@ -421,12 +479,13 @@ pub struct InvitationRequestDto {
 pub struct SearchStateDto {
     pub search_state: String,
     pub time_in_queue: f64,
+    #[serde(alias = "estimatedTimeInQueue")]
     pub estimated_queue_time: f64,
     pub is_currently_in_queue: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FriendDto {
     pub summoner_id: u64,
     pub summoner_name: String,
@@ -437,6 +496,30 @@ pub struct FriendDto {
     pub status_message: String,
 }
 
+impl<'de> Deserialize<'de> for FriendDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = Value::deserialize(deserializer)?;
+        if !row.is_object() {
+            return Err(serde::de::Error::custom("expected a friend object"));
+        }
+        let text = |key: &str| row[key].as_str().unwrap_or_default().trim().to_owned();
+        let id = &row["summonerId"];
+        let mut summoner_name = text("summonerName");
+        if summoner_name.is_empty() {
+            summoner_name = text("name");
+        }
+        Ok(Self {
+            summoner_id: id.as_u64().or_else(|| id.as_str()?.parse().ok()).unwrap_or(0),
+            summoner_name,
+            game_name: text("gameName"),
+            game_tag: text("gameTag"),
+            pid: text("pid"),
+            availability: text("availability"),
+            status_message: text("statusMessage"),
+        })
+    }
+}
+
 impl FriendDto {
     pub fn display_name(&self) -> String {
         if !self.game_name.is_empty() {
@@ -445,8 +528,10 @@ impl FriendDto {
             } else {
                 self.game_name.clone()
             }
-        } else {
+        } else if !self.summoner_name.is_empty() {
             self.summoner_name.clone()
+        } else {
+            "İsimsiz arkadaş".to_owned()
         }
     }
 
@@ -462,6 +547,13 @@ pub struct ReadyCheckDto {
     pub player_response: String,
     pub timer: f64,
     pub decliner_ids: Vec<u64>,
+}
+
+impl ReadyCheckDto {
+    pub fn pending(&self) -> bool {
+        self.state.eq_ignore_ascii_case("InProgress")
+            && self.player_response.eq_ignore_ascii_case("None")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +620,8 @@ pub struct TradeContractDto {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChampSelectSessionDto {
+    pub queue_id: i32,
+    pub allow_subset_champion_picks: bool,
     pub game_id: u64,
     pub actions: Vec<Vec<ChampSelectActionDto>>,
     pub my_team: Vec<ChampSelectPlayerDto>,
@@ -536,11 +630,54 @@ pub struct ChampSelectSessionDto {
     pub chat_details: ChampSelectChatDetailsDto,
     pub bench_enabled: bool,
     pub bench_champions: Vec<BenchChampionDto>,
+    #[serde(rename = "championSwaps", alias = "trades")]
     pub trades: Vec<TradeContractDto>,
     pub local_player_cell_id: i64,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChampionSummary {
+    pub id: i32,
+    pub name: String,
+    pub alias: String,
+}
+
 impl ChampSelectSessionDto {
+    pub fn is_aram_session(&self) -> bool {
+        self.allow_subset_champion_picks || self.bench_enabled || matches!(self.queue_id, 450 | 2400)
+    }
+
+    pub fn card_pick(&self) -> Option<(u64, i64)> {
+        if !(self.allow_subset_champion_picks || matches!(self.queue_id, 450 | 2400))
+            || self.local_player()?.champion_id > 0 {
+            return None;
+        }
+        let action = self.local_active_action()?;
+        action.action_type.eq_ignore_ascii_case("pick").then_some((self.game_id, action.id))
+    }
+
+    pub fn can_swap_bench(&self, id: i32) -> bool {
+        self.bench_enabled
+            && id > 0
+            && !self.timer.phase.eq_ignore_ascii_case("GAME_STARTING")
+            && self.local_player().is_some_and(|p| p.champion_id != id)
+            && self.bench_champions.iter().any(|b| b.champion_id == id)
+    }
+
+    pub fn available_trade(&self, id: i64) -> bool {
+        !self.timer.phase.eq_ignore_ascii_case("GAME_STARTING")
+            && self.trades.iter().any(|t| {
+                t.id == id
+                    && t.cell_id != self.local_player_cell_id
+                    && t.state.eq_ignore_ascii_case("AVAILABLE")
+                    && self
+                        .my_team
+                        .iter()
+                        .any(|p| p.cell_id == t.cell_id && p.champion_id > 0)
+            })
+    }
+
     /// Returns the currently active local action (ban or pick) if any.
     pub fn local_active_action(&self) -> Option<&ChampSelectActionDto> {
         self.actions.iter().flatten().find(|a| {
@@ -701,6 +838,16 @@ pub enum LcuCommand {
     SetLockfilePath(Option<std::path::PathBuf>),
     /// Refresh core session snapshots (`login`, `patcher`, `gameflow`, `lobby`, `friends`, `pages`).
     RefreshAll,
+    RefreshQueues,
+    RefreshFriends,
+    RefreshUx,
+    RefreshSearch,
+    RefreshChampions,
+    RefreshCards(u64, i64),
+    PickCard { game_id: u64, action_id: i64, champion_id: i32 },
+    AutoCloseUx,
+    /// Wake the REST worker to recompute a deadline after a WAMP timer change.
+    UxDeadlineChanged,
     /// Toggle automatic `kill-ux` after login succeeds and patcher is idle.
     SetAutoKillUx(bool),
     /// Toggle automatic `ReadyCheck` accept.
@@ -767,10 +914,14 @@ pub enum LcuEvent {
     LoginSession(LoginSessionDto),
     PatcherStatus(PatcherStatusDto),
     UxState(UxState),
+    Queues(Vec<QueueDto>),
+    Champions(Vec<ChampionSummary>),
+    AramCards(u64, i64, Vec<i32>),
     GameflowPhase(GameflowPhase),
     Lobby(Option<LobbyDto>),
     SearchState(Option<SearchStateDto>),
     Friends(Vec<FriendDto>),
+    FriendsUnavailable,
     ReadyCheck(Option<ReadyCheckDto>),
     ChampSelect(Option<ChampSelectSessionDto>),
     ChatMessage(ChatMessageDto),
@@ -789,6 +940,21 @@ pub enum LcuEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friend_presence_survives_optional_fields_and_mixed_ids() {
+        let rows: Vec<FriendDto> = serde_json::from_value(serde_json::json!([
+            {"summonerId":"123","gameName":"A","gameTag":"TR","availability":"dnd","statusMessage":null},
+            {"summonerId":null,"summonerName":null,"name":"B","availability":"mobile"},
+            {"summonerId":-1,"availability":"OFFLINE"}
+        ])).unwrap();
+        assert_eq!(rows.iter().filter(|row| row.is_online()).count(), 2);
+        assert_eq!(rows[0].display_name(), "A#TR");
+        assert_eq!(rows[0].summoner_id, 123);
+        assert_eq!(rows[1].display_name(), "B");
+        assert_eq!(rows[1].summoner_id, 0);
+        assert_eq!(rows[2].summoner_id, 0);
+    }
 
     #[test]
     fn parse_valid_lockfile() {

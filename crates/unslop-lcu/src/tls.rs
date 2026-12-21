@@ -155,6 +155,8 @@ pub fn build_loopback_agent() -> ureq::Agent {
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls_config)
+        .proxy(None)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(Duration::from_secs(5)))
         .http_status_as_error(false)

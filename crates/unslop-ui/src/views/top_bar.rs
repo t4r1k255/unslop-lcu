@@ -10,7 +10,7 @@ use unslop_proto::{GameflowPhase, LcuCommand, UxState};
 use crate::state::AppState;
 use crate::theme;
 
-pub fn show(ctx: &egui::Context, state: &mut AppState) {
+pub fn show(ctx: &egui::Context, state: &mut AppState, mock_only: bool) {
     egui::TopBottomPanel::top("top_bar")
         .frame(
             egui::Frame::NONE
@@ -54,15 +54,18 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
 
                 // UX status pill
                 let (ux_label, ux_color) = match state.ux_state {
-                    UxState::Killed => ("UX: Kapalı (-1 GB)", theme::SUCCESS),
+                    UxState::Quit => ("UX: Quit", theme::TEXT_MUTED),
+                    UxState::MinimizeAll => ("UX: MinimizeAll", theme::WARNING),
+                    UxState::ShowMain => ("UX: ShowMain", theme::WARNING),
+                    UxState::Killed => ("UX: Kapalı", theme::SUCCESS),
                     UxState::Running => ("UX: Açık", theme::WARNING),
                     UxState::Unknown => ("UX: Bilinmiyor", theme::TEXT_MUTED),
                 };
                 theme::pill_badge(ui, ux_label, ux_color, theme::BG_CARD);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Mock advance dev button
-                    if ui
+                    // Only show development controls for an explicit mock lockfile.
+                    if (mock_only || state.lockfile_path_input.contains("mock")) && ui
                         .button(
                             egui::RichText::new("Mock İlerlet ⏭")
                                 .size(11.5)
@@ -96,7 +99,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                             egui::RichText::new("Oto UX Kapat").size(11.5),
                         )
                         .on_hover_text(
-                            "Oturum SUCCEEDED ve yama boşta olduğunda Chromium UX'i otomatik kapatır.",
+                            "Maç onayı ve seçimde yeniden açılan League penceresini küçültür ve arayüzü kapatmayı dener. ARAM kart seçiminde Unslop üstte kalır.",
                         )
                         .changed()
                     {
@@ -117,7 +120,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
 
                     let can_kill = state.can_kill_ux();
                     let kill_btn = egui::Button::new(
-                        egui::RichText::new("UX Kapat (-1 GB)")
+                        egui::RichText::new("UX Kapat")
                             .size(11.5)
                             .strong()
                             .color(if can_kill {
@@ -145,6 +148,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 });
             });
 
+            if mock_only || (state.connected && state.phase == GameflowPhase::ChampSelect) {
+                return;
+            }
             // Row 2: Compact lockfile override selector
             ui.add_space(4.0);
             ui.horizontal(|ui| {

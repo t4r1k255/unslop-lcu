@@ -91,7 +91,6 @@ pub struct SkinEntry {
 #[derive(Debug, Clone)]
 pub struct ChampionEntry {
     pub id: i32,
-    pub key: String,
     pub name: String,
     pub search_key: String,
     pub roles: Vec<RoleFilter>,
@@ -172,7 +171,6 @@ impl OfflineCatalog {
                     .collect();
                 ChampionEntry {
                     id: c.id,
-                    key: c.key.to_string(),
                     name: c.name.to_string(),
                     search_key: fold_search_key(c.name),
                     roles,
@@ -310,6 +308,21 @@ impl Default for RuneEditorState {
 }
 
 impl RuneEditorState {
+    fn for_champion(&mut self, id: i32, name: &str) {
+        if let Some((index, template)) = self.templates.iter().enumerate()
+            .filter(|(_, t)| t.champion_id == Some(id))
+            .max_by_key(|(_, t)| t.is_default_for_champ)
+            .map(|(i,t)| (i,t.clone())) {
+            self.selected_template_idx = index;
+            self.load_template(&template);
+        } else {
+            // An unsaved draft must not point at another champion's template.
+            self.selected_template_idx = self.templates.len();
+            self.load_template(&RuneTemplate::default());
+            self.template_name_input = format!("{name} ARAM");
+        }
+    }
+
     pub fn load_template(&mut self, tpl: &RuneTemplate) {
         self.primary_style_id = tpl.primary_style_id;
         self.sub_style_id = tpl.sub_style_id;
@@ -388,19 +401,27 @@ pub struct AppState {
     pub ux_state: UxState,
     pub auto_accept: bool,
     pub auto_kill_ux: bool,
+    pub manual_ux_open: bool,
 
     // Phase & Lobby
     pub phase: GameflowPhase,
     pub lobby: Option<LobbyDto>,
     pub search_state: Option<SearchStateDto>,
+    queue_started: Option<std::time::Instant>,
     pub friends: Vec<FriendDto>,
+    pub friends_unavailable: bool,
+    pub friends_loaded: bool,
     pub ready_check: Option<ReadyCheckDto>,
+    pub queues: Option<Vec<unslop_proto::QueueDto>>,
     pub selected_queue: QueueId,
     pub first_position: PositionPref,
     pub second_position: PositionPref,
 
     // Champ Select
     pub champ_select: Option<ChampSelectSessionDto>,
+    pub aram_cards: Vec<i32>,
+    pub cards_requested: Option<std::time::Instant>,
+    pub champ_timer_updated: std::time::Instant,
     pub chat_messages: Vec<ChatMessageDto>,
     pub chat_input: String,
     pub search_query: String,
@@ -422,8 +443,6 @@ pub struct AppState {
     // Micro-Atlas GPU texture slot (evicted during InProgress!)
     pub atlas_texture: Option<TextureHandle>,
     pub atlas_uvs: HashMap<i32, AtlasUvRect>,
-    pub atlas_grid_cols: usize,
-    pub atlas_grid_rows: usize,
 
     // Safe Exit Modal & Feedback
     pub show_exit_modal: bool,
@@ -431,7 +450,6 @@ pub struct AppState {
     pub toast: Option<(bool, String)>,
 
     // Data Catalog & Worker Channels
-    pub static_data: StaticGameData,
     pub rune_store: Option<RuneStore>,
     pub last_auto_pushed_champ_id: Option<i32>,
     pub catalog: OfflineCatalog,
@@ -445,8 +463,7 @@ impl AppState {
         command_tx: Option<Sender<LcuCommand>>,
         event_rx: Option<Receiver<LcuEvent>>,
     ) -> Self {
-        let static_data = StaticGameData::embedded();
-        let catalog = OfflineCatalog::from_static_data(&static_data);
+        let catalog = OfflineCatalog::built_in();
         let initial_indices: Vec<usize> = (0..catalog.champions.len()).collect();
         let mut state = Self {
             connected: false,
@@ -460,15 +477,23 @@ impl AppState {
             ux_state: UxState::Unknown,
             auto_accept: false,
             auto_kill_ux: false,
+            manual_ux_open: false,
             phase: GameflowPhase::None,
             lobby: None,
             search_state: None,
+            queue_started: None,
             friends: Vec::new(),
+            friends_unavailable: false,
+            friends_loaded: false,
             ready_check: None,
+            queues: None,
             selected_queue: QueueId::SoloDuo,
             first_position: PositionPref::Middle,
             second_position: PositionPref::Top,
             champ_select: None,
+            aram_cards: Vec::new(),
+            cards_requested: None,
+            champ_timer_updated: std::time::Instant::now(),
             chat_messages: Vec::new(),
             chat_input: String::new(),
             search_query: String::new(),
@@ -486,12 +511,9 @@ impl AppState {
             end_of_game: None,
             atlas_texture: None,
             atlas_uvs: HashMap::new(),
-            atlas_grid_cols: 8,
-            atlas_grid_rows: 4,
             show_exit_modal: false,
             exit_requested: false,
             toast: None,
-            static_data,
             rune_store: None,
             last_auto_pushed_champ_id: None,
             catalog,
@@ -565,8 +587,27 @@ impl AppState {
         self.login_session.is_succeeded() && self.patcher_status.is_idle()
     }
 
+    pub fn watch_ux_window(&self) -> bool {
+        self.connected && self.auto_kill_ux && !self.manual_ux_open && self.can_kill_ux()
+            && self.phase.has_countdown_timer()
+            && self.lockfile_info.as_ref().is_some_and(|lock| {
+                lock.process_name == "LeagueClient" && !lock.token.starts_with("mock-")
+            })
+    }
+
+    pub fn pin_cards(&self) -> bool {
+        self.auto_kill_ux && !self.manual_ux_open
+            && self.phase == GameflowPhase::ChampSelect
+            && self.champ_select.as_ref().and_then(|cs| cs.card_pick()).is_some()
+    }
+
     /// Send an async command to the LCU worker thread (if wired).
     pub fn send_command(&mut self, cmd: LcuCommand) {
+        match &cmd {
+            LcuCommand::LaunchUx => self.manual_ux_open = true,
+            LcuCommand::KillUx | LcuCommand::SetAutoKillUx(true) => self.manual_ux_open = false,
+            _ => {}
+        }
         if let Some(tx) = &self.command_tx {
             if let Err(err) = tx.send(cmd) {
                 log::warn!("failed to send LCU command: {err}");
@@ -596,6 +637,20 @@ impl AppState {
         match event {
             LcuEvent::Disconnected(reason) => {
                 self.connected = false;
+                self.friends.clear();
+                self.friends_loaded = false;
+                self.friends_unavailable = false;
+                self.queues = None;
+                self.champ_select = None;
+                self.aram_cards.clear();
+                self.cards_requested = None;
+                self.selected_queue = QueueId::SoloDuo;
+                self.ux_state = UxState::Unknown;
+                self.ready_check = None;
+                self.phase = GameflowPhase::None;
+                self.lobby = None;
+                self.search_state = None;
+                self.queue_started = None;
                 self.lockfile_info = None;
                 self.connection_status = reason;
             }
@@ -610,12 +665,27 @@ impl AppState {
             LcuEvent::PatcherStatus(patcher) => {
                 self.patcher_status = patcher;
             }
+            LcuEvent::Queues(queues) => self.queues = Some(queues),
             LcuEvent::UxState(ux) => {
                 self.ux_state = ux;
             }
             LcuEvent::GameflowPhase(phase) => {
                 let prev = self.phase;
                 self.phase = phase;
+                if phase == GameflowPhase::Matchmaking {
+                    self.queue_started
+                        .get_or_insert_with(std::time::Instant::now);
+                } else {
+                    self.queue_started = None;
+                    self.search_state = None;
+                }
+                if prev == GameflowPhase::ChampSelect && prev != phase {
+                    self.champ_select = None;
+                    self.aram_cards.clear();
+                    self.cards_requested = None;
+                    self.selected_champion_id = None;
+                    self.selected_skin_id = 0;
+                }
                 if phase == GameflowPhase::InProgress {
                     self.enter_in_progress_sleep();
                 } else if prev == GameflowPhase::InProgress && phase == GameflowPhase::PreEndOfGame {
@@ -646,15 +716,71 @@ impl AppState {
                 self.lobby = lobby;
             }
             LcuEvent::SearchState(search) => {
+                if let Some(sample) = search.as_ref().filter(|s| s.time_in_queue.is_finite()) {
+                    let now = std::time::Instant::now();
+                    let seconds = sample.time_in_queue.clamp(0.0, 86400.0);
+                    if let Some(start) =
+                        now.checked_sub(std::time::Duration::from_secs_f64(seconds))
+                    {
+                        self.queue_started =
+                            Some(self.queue_started.map_or(start, |old| old.min(start)));
+                    }
+                }
                 self.search_state = search;
             }
             LcuEvent::Friends(friends) => {
                 self.friends = friends;
+                self.friends_loaded = true;
+                self.friends_unavailable = false;
             }
+            LcuEvent::FriendsUnavailable => self.friends_unavailable = true,
             LcuEvent::ReadyCheck(rc) => {
                 self.ready_check = rc;
             }
+            LcuEvent::Champions(rows) => {
+                for row in rows {
+                    if !(1..=i32::MAX / 1000).contains(&row.id) || row.name.trim().is_empty() {
+                        continue;
+                    }
+                    let search_key = fold_search_key(&row.name);
+                    if let Some(entry) = self.catalog.champions.iter_mut().find(|c| c.id == row.id)
+                    {
+                        entry.name = row.name;
+                        entry.search_key = search_key;
+                    } else {
+                        self.catalog.champions.push(ChampionEntry {
+                            id: row.id,
+                            name: row.name,
+                            search_key,
+                            roles: Vec::new(),
+                            skins: vec![SkinEntry {
+                                id: row.id * 1000,
+                                name: "Klasik".into(),
+                            }],
+                            accent_rgb: [55, 78, 93],
+                        });
+                    }
+                }
+                self.catalog.champions.sort_by(|a, b| a.name.cmp(&b.name));
+                self.refilter_champions();
+            }
+            LcuEvent::AramCards(game, action, cards) => {
+                if self.champ_select.as_ref().and_then(|s| s.card_pick()) == Some((game, action)) {
+                    self.aram_cards = cards;
+                }
+            }
             LcuEvent::ChampSelect(session) => {
+                if self.champ_select.as_ref().and_then(|s| s.card_pick()) != session.as_ref().and_then(|s| s.card_pick()) {
+                    self.aram_cards.clear();
+                    self.cards_requested = None;
+                }
+                if self.champ_select.as_ref().map(|s| &s.timer) != session.as_ref().map(|s| &s.timer) {
+                    self.champ_timer_updated = std::time::Instant::now();
+                }
+                if session.is_none() {
+                    self.selected_champion_id = None;
+                    self.selected_skin_id = 0;
+                }
                 if let Some(ref s) = session {
                     if let Some(local) = s.local_player() {
                         if local.spell1_id > 0 {
@@ -663,14 +789,36 @@ impl AppState {
                         if local.spell2_id > 0 {
                             self.spell2_id = local.spell2_id;
                         }
-                        if local.selected_skin_id > 0 {
-                            self.selected_skin_id = local.selected_skin_id;
+                        let previous = self
+                            .champ_select
+                            .as_ref()
+                            .and_then(|cs| cs.local_player())
+                            .map(|p| p.champion_id);
+                        if (s.is_aram_session() || self.is_aram()) && previous != Some(local.champion_id) && local.champion_id > 0 {
+                            let name = self.catalog.champion_name(local.champion_id);
+                            self.rune_editor.for_champion(local.champion_id, name);
                         }
-                        if self.selected_champion_id.is_none() && local.champion_id > 0 {
+                        if s.is_aram_session() && local.champion_id == 0 {
+                            self.selected_champion_id = None;
+                            self.selected_skin_id = 0;
+                        }
+                        if local.champion_id > 0
+                            && (s.bench_enabled
+                                || previous != Some(local.champion_id)
+                                || self.selected_champion_id.is_none())
+                        {
                             self.selected_champion_id = Some(local.champion_id);
-                            if self.selected_skin_id == 0 {
-                                self.selected_skin_id = local.champion_id * 1000;
-                            }
+                            self.selected_skin_id = if local.selected_skin_id > 0
+                                && local.selected_skin_id / 1000 == local.champion_id
+                            {
+                                local.selected_skin_id
+                            } else {
+                                local.champion_id * 1000
+                            };
+                        } else if local.selected_skin_id > 0
+                            && self.selected_champion_id == Some(local.champion_id)
+                        {
+                            self.selected_skin_id = local.selected_skin_id;
                         }
                     }
                     let locked_pick_champ = s.actions.iter().flatten().find_map(|a| {
@@ -684,7 +832,8 @@ impl AppState {
                             None
                         }
                     });
-                    if let Some(cid) = locked_pick_champ {
+                    if let Some(cid) = locked_pick_champ.filter(|&id| !s.is_aram_session()
+                        || s.local_player().is_some_and(|p| p.champion_id == id)) {
                         self.auto_push_default_runes_for(cid);
                     }
                 }
@@ -698,7 +847,12 @@ impl AppState {
                 }
             }
             LcuEvent::ChatHistory(msgs) => {
-                self.chat_messages = msgs;
+                self.chat_messages = if msgs.len() > 200 {
+                    let mut msgs = msgs;
+                    msgs.split_off(msgs.len() - 200)
+                } else {
+                    msgs
+                };
             }
             LcuEvent::PerkPages(pages) => {
                 self.rune_editor.lcu_pages = pages;
@@ -722,6 +876,7 @@ impl AppState {
 
     /// Release GPU Micro-Atlas texture handle immediately when entering `InProgress`.
     pub fn enter_in_progress_sleep(&mut self) {
+        self.atlas_uvs.clear();
         if self.atlas_texture.is_some() {
             log::info!("InProgress: dropping Micro-Atlas texture handle for zero-resource sleep");
             self.atlas_texture = None;
@@ -731,17 +886,16 @@ impl AppState {
     /// Lazily load or build the single `512x512` `RGBA8` Micro-Atlas texture (`32x32` tiles)
     /// via `unslop_data::MicroAtlas`, immediately dropping the CPU pixel buffer after GPU upload.
     pub fn ensure_atlas_loaded(&mut self, ctx: &egui::Context) {
-        if self.phase == GameflowPhase::InProgress || self.atlas_texture.is_some() {
+        if !self.show_champion_picker() || self.atlas_texture.is_some() {
             return;
         }
 
-        let patch_dir = cache_dir().join(&self.static_data.patch);
-        let mut atlas = MicroAtlas::load_or_build(&self.static_data, &patch_dir);
+        let static_data = StaticGameData::embedded();
+        let patch_dir = cache_dir().join(&static_data.patch);
+        let mut atlas = MicroAtlas::load_or_build(&static_data, &patch_dir);
 
         self.atlas_uvs.clear();
-        self.atlas_grid_cols = unslop_data::TILES_PER_ROW;
-        self.atlas_grid_rows = unslop_data::TILES_PER_ROW;
-        for champ in &self.static_data.champions {
+        for champ in &static_data.champions {
             if let Some(uv) = atlas.uv_for_champion(champ.id) {
                 self.atlas_uvs.insert(
                     champ.id,
@@ -760,11 +914,34 @@ impl AppState {
         }
     }
 
+    pub fn is_aram(&self) -> bool {
+        let id = self.selected_queue.as_i32();
+        matches!(id, 450 | 2400)
+            || self.champ_select.as_ref().is_some_and(|s| s.is_aram_session())
+            || self.queues.as_deref().is_some_and(|queues| queues.iter().any(|q| {
+                q.id == id && (q.game_mode.eq_ignore_ascii_case("ARAM")
+                    || q.game_mode.eq_ignore_ascii_case("KIWI"))
+            }))
+    }
+
+    pub fn show_champion_picker(&self) -> bool {
+        self.phase == GameflowPhase::ChampSelect && self.champ_select.is_some() && !self.is_aram()
+    }
+
+    pub fn queue_elapsed(&self) -> u64 {
+        self.queue_started
+            .map_or(0, |start| start.elapsed().as_secs())
+    }
+
     /// Recompute `filtered_champ_indices` reusing the existing `Vec<usize>` buffer.
     pub fn refilter_champions(&mut self) {
         self.folded_query = fold_turkish(&self.search_query);
         self.filtered_champ_indices.clear();
         for (idx, champ) in self.catalog.champions.iter().enumerate() {
+            // The local catalog includes duplicate, mode-specific variants.
+            if champ.id >= 60000 && self.catalog.champion_by_id(champ.id - 60000).is_some() {
+                continue;
+            }
             if self.role_filter != RoleFilter::All && !champ.roles.contains(&self.role_filter) {
                 continue;
             }
@@ -817,10 +994,59 @@ mod tests {
     }
 
     #[test]
+    fn only_active_cards_pin_and_manual_open_releases_them() {
+        let mut state = AppState::new(None, None, None);
+        state.auto_kill_ux = true;
+        state.champ_select = Some(ChampSelectSessionDto {
+            queue_id: 2400,
+            my_team: vec![Default::default()],
+            actions: vec![vec![unslop_proto::ChampSelectActionDto {
+                is_in_progress: true,
+                action_type: "pick".into(),
+                ..Default::default()
+            }]],
+            ..Default::default()
+        });
+        assert!(!state.pin_cards());
+        state.phase = GameflowPhase::ChampSelect;
+        assert!(state.pin_cards());
+        state.send_command(LcuCommand::LaunchUx);
+        assert!(!state.pin_cards());
+        state.send_command(LcuCommand::KillUx);
+        assert!(state.pin_cards());
+        state.champ_select.as_mut().unwrap().my_team[0].champion_id = 63;
+        assert!(!state.pin_cards());
+    }
+
+    #[test]
     fn auto_accept_defaults_off() {
         let state = AppState::new(None, None, None);
         assert!(!state.auto_accept);
         assert!(!state.auto_kill_ux);
+    }
+
+    #[test]
+    fn window_fallback_is_limited_to_live_ready_and_selection() {
+        let mut state = AppState::new(None, None, None);
+        state.connected = true;
+        state.auto_kill_ux = true;
+        state.phase = GameflowPhase::ReadyCheck;
+        state.login_session.state = "SUCCEEDED".into();
+        state.patcher_status.is_up_to_date = true;
+        state.lockfile_info = Some(LockfileInfo::parse("LeagueClient:1:12345:mock-test:https").unwrap());
+        assert!(!state.watch_ux_window());
+        state.lockfile_info.as_mut().unwrap().token = "fixture".into();
+        assert!(state.watch_ux_window());
+        state.phase = GameflowPhase::ChampSelect;
+        assert!(state.watch_ux_window());
+        state.send_command(LcuCommand::LaunchUx);
+        assert!(!state.watch_ux_window());
+        state.send_command(LcuCommand::KillUx);
+        state.phase = GameflowPhase::InProgress;
+        assert!(!state.watch_ux_window());
+        state.phase = GameflowPhase::ReadyCheck;
+        state.auto_kill_ux = false;
+        assert!(!state.watch_ux_window());
     }
 
     #[test]
@@ -833,5 +1059,73 @@ mod tests {
 
         state.patcher_status.is_up_to_date = true;
         assert!(state.can_kill_ux());
+    }
+
+    #[test]
+    fn live_roster_and_bench_updates_follow_the_local_cell() {
+        use unslop_proto::{BenchChampionDto, ChampionSummary, ChampSelectPlayerDto};
+        let mut state = AppState::new(None, None, None);
+        state.apply_event(LcuEvent::Champions(vec![
+            ChampionSummary { id: 63, name: "Brand".into(), ..Default::default() },
+            ChampionSummary { id: 60063, name: "Brand".into(), ..Default::default() },
+            ChampionSummary { id: 0, name: "None".into(), ..Default::default() }
+        ]));
+        state.search_query = "brand".into();
+        state.refilter_champions();
+        assert_eq!(state.filtered_champ_indices.len(), 1);
+        assert_eq!(state.catalog.champion_name(60063), "Brand");
+        let mut session = ChampSelectSessionDto {
+            bench_enabled: true,
+            my_team: vec![ChampSelectPlayerDto { champion_id: 157, ..Default::default() }],
+            bench_champions: vec![BenchChampionDto { champion_id: 60063, ..Default::default() }],
+            ..Default::default()
+        };
+        state.apply_event(LcuEvent::ChampSelect(Some(session.clone())));
+        assert!(state.champ_select.as_ref().unwrap().can_swap_bench(60063));
+        session.my_team[0].champion_id = 60063;
+        session.bench_champions[0].champion_id = 157;
+        state.apply_event(LcuEvent::ChampSelect(Some(session)));
+        assert_eq!(state.selected_champion_id, Some(60063));
+        assert!(!state.champ_select.as_ref().unwrap().can_swap_bench(60063));
+    }
+
+    #[test]
+    fn aram_never_opens_the_picker_even_when_the_bench_is_empty() {
+        let mut state = AppState::new(None, None, None);
+        state.phase = GameflowPhase::ChampSelect;
+        assert!(!state.show_champion_picker());
+        state.champ_select = Some(ChampSelectSessionDto::default());
+        assert!(state.show_champion_picker());
+        for id in [450, 2400] {
+            state.selected_queue = QueueId::from_i32(id);
+            assert!(!state.show_champion_picker());
+            state.ensure_atlas_loaded(&egui::Context::default());
+            assert!(state.atlas_texture.is_none() && state.atlas_uvs.is_empty());
+        }
+        state.selected_queue = QueueId::from_i32(999);
+        state.queues = Some(vec![unslop_proto::QueueDto {
+            id: 999, game_mode: "KIWI".into(), ..Default::default()
+        }]);
+        assert!(!state.show_champion_picker());
+        state.queues = None;
+        state.champ_select.as_mut().unwrap().bench_enabled = true;
+        assert!(!state.show_champion_picker());
+        state.champ_select.as_mut().unwrap().bench_enabled = false;
+        assert!(state.show_champion_picker());
+    }
+
+    #[test]
+    fn queue_time_never_resets_on_partial_updates() {
+        let mut state = AppState::new(None, None, None);
+        state.apply_event(LcuEvent::GameflowPhase(GameflowPhase::Matchmaking));
+        state.apply_event(LcuEvent::SearchState(Some(SearchStateDto {
+            time_in_queue: 41.0,
+            ..Default::default()
+        })));
+        state.apply_event(LcuEvent::SearchState(Some(SearchStateDto::default())));
+        assert!(state.queue_elapsed() >= 41);
+        state.apply_event(LcuEvent::GameflowPhase(GameflowPhase::Lobby));
+        assert_eq!(state.queue_elapsed(), 0);
+        assert!(state.search_state.is_none());
     }
 }

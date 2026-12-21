@@ -132,10 +132,7 @@ impl MockState {
                 };
                 self.search_state = Some(search.clone());
                 self.ready_check = None;
-                events.push(PendingEvent::update(
-                    "/lol-lobby/v2/lobby/matchmaking/search",
-                    &search,
-                ));
+                events.push(PendingEvent::update("/lol-matchmaking/v1/search", &search));
             }
             GameflowPhase::ReadyCheck => {
                 let rc = ReadyCheckDto {
@@ -153,7 +150,7 @@ impl MockState {
                     .as_ref()
                     .map(|l| l.game_config.queue_id)
                     .unwrap_or(420);
-                let cs = default_champ_select(queue_id == 450);
+                let cs = default_champ_select(matches!(queue_id, 450 | 2400));
                 self.champ_select = Some(cs.clone());
                 self.ready_check = None;
                 self.search_state = None;
@@ -481,6 +478,8 @@ fn default_perk_pages() -> Vec<PerkPageDto> {
 
 fn default_champ_select(bench_enabled: bool) -> ChampSelectSessionDto {
     ChampSelectSessionDto {
+        queue_id: if bench_enabled { 450 } else { 420 },
+        allow_subset_champion_picks: bench_enabled,
         game_id: 99001,
         actions: vec![
             vec![ChampSelectActionDto {

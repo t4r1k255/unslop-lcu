@@ -159,7 +159,7 @@ impl MockLcuServer {
 
         let token = generate_mock_token(port);
         let lockfile = LockfileInfo {
-            process_name: "LeagueClient".to_string(),
+            process_name: "mock-lcu".to_string(),
             pid: std::process::id(),
             port,
             token,
@@ -255,6 +255,37 @@ impl MockLcuServer {
             .lock()
             .expect("state poisoned")
             .quit_called
+    }
+
+    pub fn reopen_ux(&self, notify: bool) {
+        self.shared.state.lock().expect("state poisoned").ux_killed = false;
+        if notify {
+            self.shared.broadcast_events(vec![PendingEvent::update(
+                "/riotclient/ux-state", &json!("ShowMain"),
+            )]);
+        }
+    }
+
+    /// Simulate another UI answering before the WAMP notification arrives.
+    pub fn decline_silently(&self) {
+        let mut state = self.shared.state.lock().expect("state poisoned");
+        state.ready_check.as_mut().unwrap().player_response = "Declined".into();
+    }
+
+    pub fn offer_aram_cards(&self) {
+        let event = {
+            let mut st = self.shared.state.lock().expect("state poisoned");
+            let cs = st.champ_select.as_mut().unwrap();
+            cs.queue_id = 2400;
+            cs.allow_subset_champion_picks = true;
+            cs.my_team[0].champion_id = 0;
+            cs.my_team[0].champion_pick_intent = 0;
+            cs.actions.truncate(1);
+            cs.actions[0][0].action_type = "pick".into();
+            cs.actions[0][0].id = 0;
+            PendingEvent::update("/lol-champ-select/v1/session", cs)
+        };
+        self.shared.broadcast_events(vec![event]);
     }
 
     pub fn set_phase(&self, phase: GameflowPhase) {
@@ -682,8 +713,18 @@ fn route_request(
             st.ux_launch_count += 1;
             json_ok(&json!({}), Vec::new())
         }
+        ("GET", "/lol-game-queues/v1/queues") => json_ok(
+            &json!([
+                {"id":420,"mapId":11,"name":"Ranked","isVisible":true,"queueAvailability":"Available"},
+                {"id":450,"mapId":12,"name":"ARAM","isVisible":true,"queueAvailability":"Available"},
+                {"id":2400,"mapId":12,"name":"ARAM: Mayhem","isVisible":true,"queueAvailability":"Available"},
+                {"id":3270,"mapId":12,"name":"ARAM: Mayhem","isCustom":true,"isVisible":true,"queueAvailability":"Available"},
+                {"id":9992,"mapId":11,"name":"Test","isVisible":true,"queueAvailability":"Disabled"}
+            ]),
+            Vec::new(),
+        ),
         ("GET", "/riotclient/ux-state") => {
-            let label = if st.ux_killed { "Killed" } else { "Running" };
+            let label = if st.ux_killed { "Quit" } else { "Running" };
             json_ok(&label, Vec::new())
         }
         ("POST", "/process-control/v1/process/quit") => {
@@ -746,6 +787,18 @@ fn route_request(
             }
             json_ok(&json!([]), Vec::new())
         }
+        ("GET", "/lol-game-data/assets/v1/champion-summary.json") => json_ok(
+            &json!([
+                {"id":63,"name":"Brand","alias":"Brand"},
+                {"id":223,"name":"Tahm Kench","alias":"TahmKench"},
+                {"id":-1,"name":"None"}
+            ]),
+            Vec::new(),
+        ),
+        ("GET", "/lol-matchmaking/v1/search") => match &st.search_state {
+            Some(search) => json_ok(search, Vec::new()),
+            None => not_found("No search"),
+        },
         ("POST", "/lol-lobby/v2/lobby/matchmaking/search") => {
             let events = st.apply_phase(GameflowPhase::Matchmaking);
             json_ok(&json!({}), events)
@@ -789,6 +842,8 @@ fn route_request(
         }
 
         // ---- Champ Select ----
+        ("GET", "/lol-lobby-team-builder/champ-select/v1/subset-champion-list") =>
+            json_ok(&json!([63, 223, 164]), Vec::new()),
         ("GET", "/lol-champ-select/v1/session") => match &st.champ_select {
             Some(cs) => json_ok(cs, Vec::new()),
             None => not_found("Not in champ select"),
@@ -888,7 +943,7 @@ fn route_request(
                 }
             }
 
-            if let Some(rest) = path.strip_prefix("/lol-champ-select/v1/session/trades/") {
+            if let Some(rest) = path.strip_prefix("/lol-champ-select/v1/session/champion-swaps/") {
                 if let Some(id_str) = rest.strip_suffix("/request") {
                     if method == "POST" {
                         let Ok(trade_id) = id_str.parse::<i64>() else {

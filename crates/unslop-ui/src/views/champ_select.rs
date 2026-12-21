@@ -21,8 +21,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         .as_ref()
         .map(|s| {
             (
-                s.timer.phase.clone(),
-                s.timer.adjusted_time_left_in_phase.max(0),
+                if s.card_pick().is_some() {
+                    "KARTINI SEÇ".to_owned()
+                } else {
+                    match s.timer.phase.as_str() {
+                        "FINALIZATION" => "SON HAZIRLIKLAR".to_owned(),
+                        "GAME_STARTING" => "OYUN BAŞLIYOR".to_owned(),
+                        "BAN_PICK" => "SEÇİM".to_owned(),
+                        "PLANNING" => "HAZIRLIK".to_owned(),
+                        _ => s.timer.phase.clone(),
+                    }
+                },
+                (s.timer.adjusted_time_left_in_phase
+                    - state.champ_timer_updated.elapsed().as_millis() as i64)
+                    .max(0),
                 s.timer.total_time_in_phase.max(1),
             )
         })
@@ -83,220 +95,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         ui.vertical(|ui| {
             ui.set_width(center_w);
 
-            // ARAM bench strip (shown only when bench_enabled or bench has champions)
-            if let Some(bench) = state
-                .champ_select
-                .as_ref()
-                .filter(|s| s.bench_enabled || !s.bench_champions.is_empty())
-                .map(|s| s.bench_champions.clone())
-            {
-                theme::card_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("ARAM Yedek:")
-                                .size(11.5)
-                                .strong()
-                                .color(theme::TEAL),
-                        );
-                        for b in bench {
-                            let label = state.catalog.champion_name(b.champion_id).to_string();
-                            if ui.small_button(label).clicked() {
-                                state.send_command(LcuCommand::BenchSwap(b.champion_id));
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
-
-            // Champion Search + Role Filter + Micro-Atlas Grid
-            theme::card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Ara:")
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    let search_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut state.search_query)
-                                .desired_width(170.0)
-                                .hint_text("Şampiyon ara (örn. kaisa)"),
-                        )
-                        .changed();
-                    if search_changed {
-                        state.refilter_champions();
-                    }
-                    ui.separator();
-                    for role in RoleFilter::ALL {
-                        let active = state.role_filter == role;
-                        if ui
-                            .selectable_label(
-                                active,
-                                egui::RichText::new(role.label_tr()).size(11.0),
-                            )
-                            .clicked()
-                            && !active
-                        {
-                            state.role_filter = role;
-                            state.refilter_champions();
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // 32x32 UV-cropped Micro-Atlas champion grid
-                let atlas_id = state.atlas_texture.as_ref().map(|t| t.id());
-                let cols = ((center_w - 28.0) / 56.0).floor().max(4.0) as usize;
-
-                egui::ScrollArea::vertical()
-                    .id_salt("champ_grid_scroll")
-                    .max_height(150.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut clicked_champ = None;
-                        egui::Grid::new("champ_atlas_grid")
-                            .spacing(Vec2::new(6.0, 6.0))
-                            .show(ui, |ui| {
-                                for (grid_idx, &champ_idx) in
-                                    state.filtered_champ_indices.iter().enumerate()
-                                {
-                                    let champ = &state.catalog.champions[champ_idx];
-                                    let selected = state.selected_champion_id == Some(champ.id);
-                                    let stroke = if selected {
-                                        Stroke::new(2.0_f32, theme::GOLD_BRIGHT)
-                                    } else {
-                                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
-                                    };
-                                    let frame_resp = egui::Frame::NONE
-                                        .fill(if selected {
-                                            theme::BG_CARD_HOVER
-                                        } else {
-                                            theme::BG_CARD
-                                        })
-                                        .stroke(stroke)
-                                        .corner_radius(4.0)
-                                        .inner_margin(3.0)
-                                        .show(ui, |ui| {
-                                            ui.set_width(48.0);
-                                            ui.vertical_centered(|ui| {
-                                                if let (Some(tex_id), Some(uv)) =
-                                                    (atlas_id, state.atlas_uvs.get(&champ.id))
-                                                {
-                                                    let img = egui::Image::from_texture((
-                                                        tex_id,
-                                                        Vec2::splat(32.0),
-                                                    ))
-                                                    .uv(uv.rect)
-                                                    .corner_radius(3.0);
-                                                    ui.add(img);
-                                                } else {
-                                                    let (rect, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(32.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    let [r, g, b] = champ.accent_rgb;
-                                                    ui.painter().rect_filled(
-                                                        rect,
-                                                        3.0,
-                                                        Color32::from_rgb(r, g, b),
-                                                    );
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(&champ.name)
-                                                        .size(9.5)
-                                                        .color(if selected {
-                                                            theme::GOLD_BRIGHT
-                                                        } else {
-                                                            theme::TEXT_PRIMARY
-                                                        }),
-                                                );
-                                            });
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click());
-
-                                    if frame_resp.clicked() {
-                                        clicked_champ = Some(champ.id);
-                                    }
-
-                                    if (grid_idx + 1) % cols == 0 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                        if let Some(cid) = clicked_champ {
-                            state.selected_champion_id = Some(cid);
-                            state.selected_skin_id = cid * 1000;
-                        }
-                    });
-
-                ui.add_space(6.0);
-
-                // Hover / Ban / Lock buttons
-                let (active_action_id, active_action_type) = state
+            if state.is_aram() {
+                render_aram_selection(ui, state);
+                if !state
                     .champ_select
                     .as_ref()
-                    .and_then(|s| s.local_active_action())
-                    .map(|a| (a.id, a.action_type.clone()))
-                    .unwrap_or((0, String::new()));
-                let has_champ = state.selected_champion_id.is_some();
-                let selected_name = state
-                    .selected_champion_id
-                    .map(|id| state.catalog.champion_name(id).to_string())
-                    .unwrap_or_else(|| "Seçilmedi".to_string());
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Seçili: {selected_name}"))
-                            .size(12.0)
-                            .strong()
-                            .color(theme::GOLD_BRIGHT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(has_champ, theme::teal_button("Kilitle"))
-                            .clicked()
-                        {
-                            if let Some(cid) = state.selected_champion_id {
-                                state.send_command(LcuCommand::ChampSelectAction {
-                                    action_id: active_action_id,
-                                    champion_id: cid,
-                                    completed: true,
-                                });
-                                if !active_action_type.eq_ignore_ascii_case("ban") {
-                                    state.auto_push_default_runes_for(cid);
-                                }
-                            }
-                        }
-                        if ui
-                            .add_enabled(has_champ, theme::danger_button("Banla"))
-                            .clicked()
-                        {
-                            if let Some(cid) = state.selected_champion_id {
-                                state.send_command(LcuCommand::ChampSelectAction {
-                                    action_id: active_action_id,
-                                    champion_id: cid,
-                                    completed: true,
-                                });
-                            }
-                        }
-                        if ui
-                            .add_enabled(has_champ, egui::Button::new("Hover"))
-                            .clicked()
-                        {
-                            if let Some(cid) = state.selected_champion_id {
-                                state.send_command(LcuCommand::ChampSelectAction {
-                                    action_id: active_action_id,
-                                    champion_id: cid,
-                                    completed: false,
-                                });
-                            }
-                        }
-                    });
-                });
-            });
+                    .and_then(|s| s.local_player())
+                    .is_some_and(|p| p.champion_id > 0)
+                {
+                    return;
+                }
+            } else if state.show_champion_picker() {
+                render_champion_picker(ui, state, center_w);
+            } else {
+                ui.weak("Şampiyon seçimi bekleniyor…");
+            }
 
             ui.add_space(6.0);
 
@@ -399,7 +212,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             ui.add_space(6.0);
 
             // Compact 9-slot Interactive Rune Editor
-            render_rune_editor(ui, state);
+            if state.is_aram() {
+                egui::CollapsingHeader::new("Rünler")
+                    .id_salt(("aram_runes", state.selected_champion_id))
+                    .show(ui, |ui| render_rune_editor(ui, state));
+            } else {
+                render_rune_editor(ui, state);
+            }
         });
 
         ui.add_space(6.0);
@@ -407,9 +226,313 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         // Right: Enemy rail + Mini Champ Select Chat
         ui.vertical(|ui| {
             ui.set_width(rail_w);
-            render_team_rail(ui, state, false);
-            ui.add_space(6.0);
+            if !state.is_aram()
+                || state
+                    .champ_select
+                    .as_ref()
+                    .is_some_and(|s| s.their_team.iter().any(|p| p.champion_id > 0))
+            {
+                render_team_rail(ui, state, false);
+                ui.add_space(6.0);
+            }
             render_mini_chat(ui, state);
+        });
+    });
+}
+
+fn render_aram_selection(ui: &mut egui::Ui, state: &mut AppState) {
+    let Some(session) = state.champ_select.as_ref() else {
+        ui.weak("ARAM kadrosu bekleniyor…");
+        return;
+    };
+    if let Some((game_id, action_id)) = session.card_pick() {
+        if state.aram_cards.is_empty()
+            && state
+                .cards_requested
+                .is_none_or(|t| t.elapsed().as_secs() >= 1)
+        {
+            state.cards_requested = Some(std::time::Instant::now());
+            state.send_command(LcuCommand::RefreshCards(game_id, action_id));
+        }
+        let mut choice = None;
+        theme::gold_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Şampiyonunu seç");
+            ui.add_space(8.0);
+            if state.aram_cards.is_empty() {
+                ui.weak("Kartlar bekleniyor…");
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for &id in &state.aram_cards {
+                        let name = state
+                            .catalog
+                            .champion_by_id(id)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| format!("#{id}"));
+                        if ui
+                            .add_sized([138.0, 54.0], theme::teal_button(&name))
+                            .clicked()
+                        {
+                            choice = Some(id);
+                        }
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            if ui.small_button("Orijinal istemciyi aç").clicked() {
+                state.send_command(LcuCommand::LaunchUx);
+            }
+        });
+        if let Some(champion_id) = choice {
+            state.send_command(LcuCommand::PickCard {
+                game_id,
+                action_id,
+                champion_id,
+            });
+        }
+        return;
+    }
+    let mut swap = None;
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Şampiyonun").color(theme::TEXT_MUTED));
+            let id = session.local_player().map_or(0, |p| p.champion_id);
+            let name = state.catalog.champion_by_id(id).map(|c| c.name.as_str());
+            ui.label(
+                egui::RichText::new(name.unwrap_or("Bekleniyor…"))
+                    .size(16.0)
+                    .strong()
+                    .color(theme::GOLD_BRIGHT),
+            );
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Yedekler").color(theme::TEAL));
+            let mut any = false;
+            for slot in &session.bench_champions {
+                let id = slot.champion_id;
+                if id <= 0 {
+                    continue;
+                }
+                any = true;
+                if let Some(champ) = state.catalog.champion_by_id(id) {
+                    if ui
+                        .add_enabled(session.can_swap_bench(id), egui::Button::new(&champ.name))
+                        .clicked()
+                    {
+                        swap = Some(id);
+                    }
+                } else {
+                    ui.weak(format!("#{id}"));
+                }
+            }
+            if !any {
+                ui.weak("Henüz yedek yok");
+            }
+        });
+    });
+    if let Some(id) = swap {
+        state.send_command(LcuCommand::BenchSwap(id));
+    }
+}
+
+fn render_champion_picker(ui: &mut egui::Ui, state: &mut AppState, center_w: f32) {
+    // Champion Search + Role Filter + Micro-Atlas Grid
+    theme::card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Ara:")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let search_changed = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.search_query)
+                        .desired_width(170.0)
+                        .hint_text("Şampiyon ara (örn. kaisa)"),
+                )
+                .changed();
+            if search_changed {
+                state.refilter_champions();
+            }
+            ui.separator();
+            for role in RoleFilter::ALL {
+                let active = state.role_filter == role;
+                if ui
+                    .selectable_label(active, egui::RichText::new(role.label_tr()).size(11.0))
+                    .clicked()
+                    && !active
+                {
+                    state.role_filter = role;
+                    state.refilter_champions();
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // 32x32 UV-cropped Micro-Atlas champion grid
+        let atlas_id = state.atlas_texture.as_ref().map(|t| t.id());
+        let cols = ((center_w - 28.0) / 56.0).floor().max(4.0) as usize;
+
+        egui::ScrollArea::vertical()
+            .id_salt("champ_grid_scroll")
+            .max_height(150.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut clicked_champ = None;
+                egui::Grid::new("champ_atlas_grid")
+                    .spacing(Vec2::new(6.0, 6.0))
+                    .show(ui, |ui| {
+                        for (grid_idx, &champ_idx) in
+                            state.filtered_champ_indices.iter().enumerate()
+                        {
+                            let champ = &state.catalog.champions[champ_idx];
+                            let selected = state.selected_champion_id == Some(champ.id);
+                            let stroke = if selected {
+                                Stroke::new(2.0_f32, theme::GOLD_BRIGHT)
+                            } else {
+                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                            };
+                            let frame_resp = egui::Frame::NONE
+                                .fill(if selected {
+                                    theme::BG_CARD_HOVER
+                                } else {
+                                    theme::BG_CARD
+                                })
+                                .stroke(stroke)
+                                .corner_radius(4.0)
+                                .inner_margin(3.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(48.0);
+                                    ui.vertical_centered(|ui| {
+                                        if let (Some(tex_id), Some(uv)) =
+                                            (atlas_id, state.atlas_uvs.get(&champ.id))
+                                        {
+                                            let img = egui::Image::from_texture((
+                                                tex_id,
+                                                Vec2::splat(32.0),
+                                            ))
+                                            .uv(uv.rect)
+                                            .corner_radius(3.0);
+                                            ui.add(img);
+                                        } else {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(32.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let [r, g, b] = champ.accent_rgb;
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                3.0,
+                                                Color32::from_rgb(r, g, b),
+                                            );
+                                            ui.painter().text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                champ
+                                                    .name
+                                                    .chars()
+                                                    .take(2)
+                                                    .collect::<String>()
+                                                    .to_uppercase(),
+                                                egui::FontId::proportional(13.0),
+                                                theme::TEXT_PRIMARY,
+                                            );
+                                        }
+                                        ui.label(egui::RichText::new(&champ.name).size(9.5).color(
+                                            if selected {
+                                                theme::GOLD_BRIGHT
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            },
+                                        ));
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+
+                            if frame_resp.clicked() {
+                                clicked_champ = Some(champ.id);
+                            }
+
+                            if (grid_idx + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                if let Some(cid) = clicked_champ {
+                    state.selected_champion_id = Some(cid);
+                    state.selected_skin_id = cid * 1000;
+                }
+            });
+
+        ui.add_space(6.0);
+
+        // Hover / Ban / Lock buttons
+        let (active_action_id, active_action_type) = state
+            .champ_select
+            .as_ref()
+            .and_then(|s| s.local_active_action())
+            .map(|a| (a.id, a.action_type.clone()))
+            .unwrap_or((0, String::new()));
+        let has_champ = state.selected_champion_id.is_some();
+        let can_pick = has_champ && active_action_type.eq_ignore_ascii_case("pick");
+        let can_ban = has_champ && active_action_type.eq_ignore_ascii_case("ban");
+        let selected_name = state
+            .selected_champion_id
+            .map(|id| state.catalog.champion_name(id).to_string())
+            .unwrap_or_else(|| "Seçilmedi".to_string());
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Seçili: {selected_name}"))
+                    .size(12.0)
+                    .strong()
+                    .color(theme::GOLD_BRIGHT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(can_pick, theme::teal_button("Kilitle"))
+                    .clicked()
+                {
+                    if let Some(cid) = state.selected_champion_id {
+                        state.send_command(LcuCommand::ChampSelectAction {
+                            action_id: active_action_id,
+                            champion_id: cid,
+                            completed: true,
+                        });
+                        if !active_action_type.eq_ignore_ascii_case("ban") {
+                            state.auto_push_default_runes_for(cid);
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(can_ban, theme::danger_button("Banla"))
+                    .clicked()
+                {
+                    if let Some(cid) = state.selected_champion_id {
+                        state.send_command(LcuCommand::ChampSelectAction {
+                            action_id: active_action_id,
+                            champion_id: cid,
+                            completed: true,
+                        });
+                    }
+                }
+                if ui
+                    .add_enabled(can_pick || can_ban, egui::Button::new("Hover"))
+                    .clicked()
+                {
+                    if let Some(cid) = state.selected_champion_id {
+                        state.send_command(LcuCommand::ChampSelectAction {
+                            action_id: active_action_id,
+                            champion_id: cid,
+                            completed: false,
+                        });
+                    }
+                }
+            });
         });
     });
 }
@@ -441,7 +564,12 @@ fn render_team_rail(ui: &mut egui::Ui, state: &mut AppState, is_ally: bool) {
 
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(egui::RichText::new(title).size(11.5).strong().color(title_color));
+        ui.label(
+            egui::RichText::new(title)
+                .size(11.5)
+                .strong()
+                .color(title_color),
+        );
         ui.separator();
 
         if players.is_empty() {
@@ -464,7 +592,11 @@ fn render_team_rail(ui: &mut egui::Ui, state: &mut AppState, is_ally: bool) {
                 p.champion_pick_intent
             };
             let champ_label = if champ_id > 0 {
-                let name = state.catalog.champion_name(champ_id);
+                let name = state
+                    .catalog
+                    .champion_by_id(champ_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("#{champ_id}"));
                 if p.champion_id > 0 {
                     name.to_string()
                 } else {
@@ -497,7 +629,13 @@ fn render_team_rail(ui: &mut egui::Ui, state: &mut AppState, is_ally: bool) {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(champ_label).size(11.5).strong());
                     if is_ally && !is_me {
-                        if let Some(tr) = trades.iter().find(|t| t.cell_id == p.cell_id) {
+                        if let Some(tr) = trades.iter().find(|t| {
+                            t.cell_id == p.cell_id
+                                && state
+                                    .champ_select
+                                    .as_ref()
+                                    .is_some_and(|s| s.available_trade(t.id))
+                        }) {
                             if ui.small_button("Takas").clicked() {
                                 trade_to_request = Some(tr.id);
                             }
@@ -547,6 +685,12 @@ fn render_rune_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 .width(145.0)
                 .show_ui(ui, |ui| {
                     for (idx, label) in tpl_names.iter().enumerate() {
+                        if state.is_aram()
+                            && state.rune_editor.templates[idx].champion_id
+                                != state.selected_champion_id
+                        {
+                            continue;
+                        }
                         if ui
                             .selectable_value(
                                 &mut state.rune_editor.selected_template_idx,
@@ -579,7 +723,13 @@ fn render_rune_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 state.persist_rune_templates();
                 state.toast = Some((false, "Rün şablonu yerel olarak kaydedildi.".to_string()));
             }
-            if ui.small_button("Varsayılan Yap").clicked() {
+            if ui
+                .add_enabled(
+                    state.rune_editor.selected_template_idx < state.rune_editor.templates.len(),
+                    egui::Button::new("Varsayılan Yap").small(),
+                )
+                .clicked()
+            {
                 if let Some(cid) = state.selected_champion_id {
                     state.rune_editor.mark_default_for_champion(cid);
                     state.persist_rune_templates();
@@ -615,15 +765,21 @@ fn render_rune_editor(ui: &mut egui::Ui, state: &mut AppState) {
             ui.vertical(|ui| {
                 ui.set_min_width(ui.available_width() * 0.56);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Birincil:").size(11.0).color(theme::TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new("Birincil:")
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
                     for tree in &trees {
                         let active = state.rune_editor.primary_style_id == tree.id;
                         if ui
                             .selectable_label(
                                 active,
-                                egui::RichText::new(&tree.name)
-                                    .size(11.0)
-                                    .color(if active { tree.color } else { theme::TEXT_PRIMARY }),
+                                egui::RichText::new(&tree.name).size(11.0).color(if active {
+                                    tree.color
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }),
                             )
                             .clicked()
                             && !active
@@ -688,7 +844,11 @@ fn render_rune_editor(ui: &mut egui::Ui, state: &mut AppState) {
             // Secondary Tree (Slots 4..=5) + Stat Shards (Slots 6..=8)
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("İkincil:").size(11.0).color(theme::TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new("İkincil:")
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
                     for tree in trees
                         .iter()
                         .filter(|t| t.id != state.rune_editor.primary_style_id)
@@ -697,9 +857,11 @@ fn render_rune_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         if ui
                             .selectable_label(
                                 active,
-                                egui::RichText::new(&tree.name)
-                                    .size(11.0)
-                                    .color(if active { tree.color } else { theme::TEXT_PRIMARY }),
+                                egui::RichText::new(&tree.name).size(11.0).color(if active {
+                                    tree.color
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }),
                             )
                             .clicked()
                             && !active
@@ -739,7 +901,11 @@ fn render_rune_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 }
 
                 ui.add_space(3.0);
-                ui.label(egui::RichText::new("Özellik Parçaları:").size(10.5).color(theme::TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new("Özellik Parçaları:")
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
                 for (row_idx, shard_row) in shards.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         for shard in shard_row {
@@ -827,4 +993,97 @@ fn render_mini_chat(ui: &mut egui::Ui, state: &mut AppState) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unslop_proto::{BenchChampionDto, ChampSelectSessionDto, GameflowPhase, QueueId};
+
+    #[test]
+    fn two_cards_are_visible_before_assignment_without_unrelated_runes() {
+        let mut state = AppState::new(None, None, None);
+        state.phase = GameflowPhase::ChampSelect;
+        let mut session = ChampSelectSessionDto {
+            queue_id: 2400,
+            game_id: 123,
+            allow_subset_champion_picks: true,
+            my_team: vec![ChampSelectPlayerDto::default()],
+            actions: vec![vec![unslop_proto::ChampSelectActionDto {
+                is_in_progress: true,
+                action_type: "pick".into(),
+                ..Default::default()
+            }]],
+            ..Default::default()
+        };
+        state.apply_event(unslop_proto::LcuEvent::ChampSelect(Some(session.clone())));
+        state.apply_event(unslop_proto::LcuEvent::AramCards(123, 0, vec![24, 157]));
+        let ctx = egui::Context::default();
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut state));
+        });
+        let labels: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some(text.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for label in ["Şampiyonunu seç", "Jax", "Yasuo"] {
+            assert!(labels.contains(&label), "{labels:?}");
+        }
+        assert!(!labels
+            .iter()
+            .any(|t| t.contains("Kai'Sa") || t.contains("Kostüm")));
+        session.my_team[0].champion_id = 24;
+        session.actions[0][0].completed = true;
+        state.apply_event(unslop_proto::LcuEvent::ChampSelect(Some(session)));
+        state.apply_event(unslop_proto::LcuEvent::AramCards(123, 0, vec![24, 157]));
+        assert!(state.aram_cards.is_empty());
+        assert_eq!(state.rune_editor.template_name_input, "Jax ARAM");
+    }
+
+    #[test]
+    fn mayhem_draws_assignment_and_bench_instead_of_draft_controls() {
+        let mut state = AppState::new(None, None, None);
+        state.phase = GameflowPhase::ChampSelect;
+        state.selected_queue = QueueId::from_i32(2400);
+        state.champ_select = Some(ChampSelectSessionDto {
+            bench_enabled: true,
+            my_team: vec![ChampSelectPlayerDto {
+                champion_id: 157,
+                ..Default::default()
+            }],
+            bench_champions: vec![BenchChampionDto {
+                champion_id: 24,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut state));
+        });
+        let labels: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some(text.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for label in ["Şampiyonun", "Yasuo", "Yedekler", "Jax"] {
+            assert!(labels.contains(&label), "{label} missing: {labels:?}");
+        }
+        for label in ["Ara:", "Kilitle", "Banla", "Hover", "Aatrox"] {
+            assert!(!labels.contains(&label), "unexpected draft label: {label}");
+        }
+    }
 }

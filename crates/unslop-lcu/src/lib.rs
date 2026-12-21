@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod discovery;
+pub mod live_game;
 pub mod safety;
 pub mod tls;
 

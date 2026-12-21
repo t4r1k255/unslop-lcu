@@ -1,14 +1,17 @@
 # Unslop LCU — Cross-OS Devir & Windows Canlı Test Rehberi (`HANDOFF.md`)
 
+20 Aralık güncellemesi · [Çekirdek RAM analizi](RAM-ANALIZI.md) ve [kostüm ile maç sonu regresyonları](REGRESYONLAR.md) ayrı izleniyor.
+
 > Windows Antigravity oturumunda bu klasörü Workspace olarak açıp yeni sohbete şunu yapıştırman yeterli:
 > `@HANDOFF.md dosyasını oku; CachyOS'ta geliştirdiğimiz unslop-lcu.exe'yi Windows üzerinde gerçek LeagueClient.exe karşısında canlı test ediyoruz.`
 
 ---
 
 ## 1. Mevcut Durum Özeti
-- **CachyOS geliştirme & doğrulama tamamlandı:** 5 crate'li modular workspace, **32 / 32 birim + uçtan uca TLS/WAMP testi** geçiyor (`crates/unslop-lcu/tests/e2e_lifecycle.rs` dahil).
+- **Windows yerel doğrulama** — 5 crate'li modular workspace, **41 / 41 birim + uçtan uca TLS/WAMP testi** geçiyor (`crates/unslop-lcu/tests/e2e_lifecycle.rs` dahil).
 - **Standalone Windows binary hazır:** `target/x86_64-pc-windows-gnu/release/unslop-lcu.exe` (**`6.6 MB`**, `IMAGE_SUBSYSTEM_WINDOWS_GUI`, sıfır harici DLL — GitHub Releases `v0.1.0-alpha` altında ekli).
 - **Sıradaki adım:** Windows'ta gerçek `LeagueClient.exe` karşısında canlı doğrulama (RAM/CPU ölçümü, `kill-ux`/`launch-ux` davranışı, DPI ölçekleme, Champ Select rün/büyü/kostüm senkronu ve maç sonu skor akışı).
+- **21 Aralık yönü:** `LeagueClient.exe` olmadan ARAM için Riot Client açık oturumunu kullanan hafif servis planı: [CANLI-ISTEMCI-PLANI.md](CANLI-ISTEMCI-PLANI.md).
 
 ---
 
@@ -44,11 +47,9 @@
 ---
 
 ## 4. Windows Canlı Test Kontrol Listesi
-1. **Lobi & `kill-ux`:** Normal LoL'ü açıp ana lobiye kadar giriş yap. Görev Yöneticisi'nde `LeagueClientUxRender.exe` (~1+ GB) değerini gör. `unslop-lcu.exe`'yi başlat:
-   - Otomatik `Bağlı (:port)` olmalı ve 300 ms sonra `kill-ux` ile orijinal Chromium penceresini kapatmalı.
-   - Görev Yöneticisi'nde `unslop-lcu.exe` RAM (~15–25 MB) ve boşta CPU (`%0.0`) değerlerini doğrula.
-2. **Mağaza / Ganimet Döngüsü:** **`Mağaza/Ganimet Aç`** → orijinal pencerenin açıldığını ve açık kaldığını (geri kapanmadığını), ardından **`UX Kapat (-1 GB)`** ile tekrar kapandığını kontrol et.
-3. **Champ Select (Özel Oyun / Antrenman Modu):**
+1. **Lobi ve bellek ölçümü** — Aynı lobide, aynı pencere boyutunda Görev Yöneticisi’ndeki tüm League satırlarını ve Unslop’u ayrı kaydet. Orijinal arayüz açıkken ve kapatma isteğinden 30 saniye sonra karşılaştır. `Quit` yanıtı bir bellek ölçümü değildir. Unslop için 15–22 MB hedeftir.
+2. **Mod ve UX kontrolü** — **Yenile** ile listeyi güncelle. ARAM ve etkinse ARAM Mayhem ayrı görünmeli. **Mağaza/Ganimet Aç** sonrasında pencere kullanıcı kapatana kadar açık kalmalı. **UX Kapat** sonrası ve maç bulunduğunda üst çubuktaki LCU yanıtını ve gerçek pencere durumunu ayrı kaydet. İkon atlası yalnızca serbest şampiyon seçimi olan ekranlarda yüklenir. ARAM ve Mayhem’de arama, rol filtreleri ve seçim ızgarası görünmemeli.
+3. **Arama ve şampiyon seçimi** — Geçen sürenin ilerlediğini kontrol et. Tahmin yoksa çizgi görünmeli. İlk seçimde `/lol-lobby-team-builder/champ-select/v1/subset-champion-list` ve gerekirse `/lol-champ-select/v1/pickable-champion-ids` üzerinden gelen 2–3 kartın orijinal istemciyle eşleştiğini kontrol et. Yerel seçim eylemi aktifken bir karta tıklayınca seçimin iki pencerede de göründüğünü doğrula. Canlı doğrulama tamamlanana kadar gerekirse **Oto UX Kapat** seçeneğini devre dışı bırak. ARAM yedeklerinden birini seçtikten sonra takım satırı ve seçili şampiyon değişmeli. Aynı yedeğe ikinci tıklama eski kimliği kullanmamalı. Takım arkadaşıyla takas yolu `/lol-champ-select/v1/session/champion-swaps/{id}/request`.
    - Arama kutusunda `kaisa`, `irelia` gibi aramaların anında çalıştığını gör.
    - Kostüm, D/F büyüler ve 9-slot **`LCU'ya Gönder`** (`[Unslop]` sayfası) akışını doğrula.
 4. **Maç İçi Uyku & Çıkış Kilidi:** Oyuna girdiğinde (`InProgress`) uyku ekranına geçtiğini ve `X` çıkış penceresinde **`LoL'ü Tamamen Kapat`** seçeneğinin kilitli olduğunu kontrol et.
@@ -63,5 +64,6 @@
 
 ## 5. Derleme Komutları
 - **CachyOS → Windows tek `.exe`:** `./scripts/build-windows.sh` (`cargo-zigbuild` + `llvm-dlltool`)
-- **Windows yerel derleme (Rust kuruluysa):** `cargo build --release -p unslop-ui`
+- **Windows yerel derleme (PowerShell, MSVC):** `$env:RUSTFLAGS="-C target-feature=+crt-static"; cargo build --target x86_64-pc-windows-msvc --release --locked -p unslop-ui`. Çıktı `target/x86_64-pc-windows-msvc/release/unslop-lcu.exe`.
+- **Salt okunur canlı kontrol** — `cargo test --workspace --locked --test live_readonly -- --ignored --nocapture` yalnızca UX durumunu ve kuyrukları okur. `MinimizeAll` küçültme isteğini belirtir.
 - **Tam test paketi:** `cargo test --workspace --offline`

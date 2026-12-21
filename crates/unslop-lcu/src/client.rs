@@ -25,7 +25,7 @@ use unslop_proto::{
     RuneTemplate, SearchStateDto, UxState, WampEvent, WampEventType,
 };
 
-use crate::discovery::discover_lockfile;
+use crate::discovery::{discover_lockfile, read_lockfile_from_path};
 use crate::safety::{build_rune_page_payload, select_rune_page_target, SafetyState};
 use crate::tls::{build_loopback_agent, connect_loopback_ws, ensure_loopback_url};
 
@@ -69,6 +69,19 @@ pub struct LcuHandle {
 impl LcuHandle {
     /// Start both background OS threads immediately.
     pub fn start(initial_lockfile: Option<PathBuf>, wakeup: WakeupCallback) -> Self {
+        Self::start_workers(initial_lockfile, false, wakeup)
+    }
+
+    /// Connect only to the designated synthetic server, including after reconnects.
+    pub fn start_mock(lockfile_path: PathBuf, wakeup: WakeupCallback) -> Self {
+        Self::start_workers(Some(lockfile_path), true, wakeup)
+    }
+
+    fn start_workers(
+        initial_lockfile: Option<PathBuf>,
+        mock_only: bool,
+        wakeup: WakeupCallback,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<LcuCommand>();
         let (event_tx, event_rx) = unbounded::<LcuEvent>();
 
@@ -77,8 +90,11 @@ impl LcuHandle {
         let safety = Arc::new(Mutex::new(SafetyState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let force_reconnect = Arc::new(AtomicBool::new(false));
+        let friends_pending = Arc::new(AtomicBool::new(false));
 
         let ws_ctx = WorkerCtx {
+            mock_only,
+            friends_pending: Arc::clone(&friends_pending),
             active_lockfile: Arc::clone(&active_lockfile),
             lockfile_override: Arc::clone(&lockfile_override),
             safety: Arc::clone(&safety),
@@ -90,6 +106,8 @@ impl LcuHandle {
         };
 
         let rest_ctx = WorkerCtx {
+            mock_only,
+            friends_pending,
             active_lockfile: Arc::clone(&active_lockfile),
             lockfile_override,
             safety,
@@ -150,6 +168,8 @@ impl Drop for LcuHandle {
 
 #[derive(Clone)]
 struct WorkerCtx {
+    mock_only: bool,
+    friends_pending: Arc<AtomicBool>,
     active_lockfile: Arc<RwLock<Option<LockfileInfo>>>,
     lockfile_override: Arc<RwLock<Option<PathBuf>>>,
     safety: Arc<Mutex<SafetyState>>,
@@ -161,6 +181,18 @@ struct WorkerCtx {
 }
 
 impl WorkerCtx {
+    fn friends_visible(&self) -> bool {
+        self.safety.lock().is_ok_and(|s| {
+            matches!(s.gameflow, GameflowPhase::None | GameflowPhase::Lobby | GameflowPhase::Matchmaking)
+        })
+    }
+
+    fn request_friends(&self) {
+        if self.friends_visible() && !self.friends_pending.swap(true, Ordering::AcqRel) {
+            let _ = self.internal_cmd_tx.send(LcuCommand::RefreshFriends);
+        }
+    }
+
     fn emit(&self, event: LcuEvent) {
         if self.event_tx.send(event).is_ok() {
             (self.wakeup)();
@@ -179,6 +211,11 @@ impl WorkerCtx {
     }
 
     fn set_active_lockfile(&self, info: Option<LockfileInfo>) {
+        if info.is_none() {
+            if let Ok(mut s) = self.safety.lock() {
+                s.reset_connection_state();
+            }
+        }
         if let Ok(mut g) = self.active_lockfile.write() {
             *g = info;
         }
@@ -215,9 +252,22 @@ fn run_ws_listener(ctx: WorkerCtx) {
         ctx.force_reconnect.store(false, Ordering::Relaxed);
 
         let override_path = ctx.current_override();
-        let Some((path, lockfile)) = discover_lockfile(override_path.as_deref()) else {
+        let discovered = if ctx.mock_only {
+            override_path.and_then(|path| {
+                let info = read_lockfile_from_path(&path).ok()?;
+                (info.process_name == "mock-lcu").then_some((path, info))
+            })
+        } else {
+            discover_lockfile(override_path.as_deref())
+        };
+        let Some((path, lockfile)) = discovered else {
             ctx.set_active_lockfile(None);
-            let msg = "Lockfile bulunamadı — League Client bekleniyor...".to_string();
+            let msg = if ctx.mock_only {
+                "Mock LCU lockfile bekleniyor..."
+            } else {
+                "Lockfile bulunamadı — League Client bekleniyor..."
+            }
+            .to_string();
             if last_disconnected_msg.as_deref() != Some(&msg) {
                 ctx.emit(LcuEvent::Disconnected(msg.clone()));
                 last_disconnected_msg = Some(msg);
@@ -261,21 +311,37 @@ fn run_ws_listener(ctx: WorkerCtx) {
 
         // Populate initial snapshots on the keep-alive REST thread.
         let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshAll);
+        let mut last_search = Instant::now();
 
         loop {
+            // A quiet WAMP feed can omit search updates. Reuse the socket wakeup
+            // for a sparse snapshot only while actually matchmaking.
+            if last_search.elapsed() >= Duration::from_secs(3) {
+                last_search = Instant::now();
+                if ctx
+                    .safety
+                    .lock()
+                    .is_ok_and(|s| s.gameflow == GameflowPhase::Matchmaking)
+                {
+                    let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshSearch);
+                }
+            }
             if ctx.shutdown.load(Ordering::Relaxed) || ctx.force_reconnect.load(Ordering::Relaxed) {
                 let _ = socket.close(None);
                 break;
             }
 
             match socket.read() {
-                Ok(Message::Text(text)) => {
-                    match parse_wamp_event(text.as_str()) {
-                        Ok(Some(event)) => handle_wamp_event(&ctx, event),
-                        Ok(None) => {}
-                        Err(err) => debug!("ignoring malformed WAMP frame: {err}"),
+                Ok(Message::Text(text)) => match parse_wamp_event(text.as_str()) {
+                    Ok(Some(event)) => {
+                        if event.uri == "/lol-matchmaking/v1/search" {
+                            last_search = Instant::now();
+                        }
+                        handle_wamp_event(&ctx, event);
                     }
-                }
+                    Ok(None) => {}
+                    Err(err) => debug!("ignoring malformed WAMP frame: {err}"),
+                },
                 Ok(Message::Ping(payload)) => {
                     let _ = socket.send(Message::Pong(payload));
                 }
@@ -310,6 +376,10 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
     let is_delete = event.event_type == WampEventType::Delete;
 
     match uri {
+        "/riotclient/ux-state" => publish_ux(ctx, &event.data),
+        "/lol-game-queues/v1/queues" | "/lol-game-queues/v1/matchmaking-queues" => {
+            let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshQueues);
+        }
         "/lol-login/v1/session" => {
             if let Ok(dto) = serde_json::from_value::<LoginSessionDto>(event.data) {
                 let trigger_auto_kill = if let Ok(mut s) = ctx.safety.lock() {
@@ -318,9 +388,12 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
                 } else {
                     false
                 };
+                if dto.is_succeeded() {
+                    let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshQueues);
+                }
                 ctx.emit(LcuEvent::LoginSession(dto));
                 if trigger_auto_kill {
-                    let _ = ctx.internal_cmd_tx.send(LcuCommand::KillUx);
+                    let _ = ctx.internal_cmd_tx.send(LcuCommand::AutoCloseUx);
                 }
             }
         }
@@ -334,16 +407,34 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
                 };
                 ctx.emit(LcuEvent::PatcherStatus(dto));
                 if trigger_auto_kill {
-                    let _ = ctx.internal_cmd_tx.send(LcuCommand::KillUx);
+                    let _ = ctx.internal_cmd_tx.send(LcuCommand::AutoCloseUx);
                 }
             }
         }
         "/lol-gameflow/v1/gameflow-phase" => {
             if let Ok(phase) = serde_json::from_value::<GameflowPhase>(event.data) {
                 if let Ok(mut s) = ctx.safety.lock() {
-                    s.gameflow = phase;
+                    s.transition(phase);
                 }
                 ctx.emit(LcuEvent::GameflowPhase(phase));
+                match phase {
+                    GameflowPhase::None | GameflowPhase::Lobby => ctx.request_friends(),
+                    GameflowPhase::Matchmaking => {
+                        let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshSearch);
+                    }
+                    GameflowPhase::ReadyCheck | GameflowPhase::ChampSelect => {
+                        if phase == GameflowPhase::ChampSelect {
+                            let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshChampions);
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    phase,
+                    GameflowPhase::ReadyCheck | GameflowPhase::ChampSelect | GameflowPhase::Lobby
+                ) {
+                    let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshUx);
+                }
             }
         }
         "/lol-lobby/v2/lobby" => {
@@ -354,6 +445,11 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
             }
         }
         "/lol-lobby/v2/lobby/matchmaking/search-state" => {
+            if event.data["searchState"].as_str() == Some("Searching") {
+                let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshSearch);
+            }
+        }
+        "/lol-matchmaking/v1/search" => {
             if is_delete || event.data.is_null() {
                 ctx.emit(LcuEvent::SearchState(None));
             } else if let Ok(dto) = serde_json::from_value::<SearchStateDto>(event.data) {
@@ -361,10 +457,18 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
             }
         }
         "/lol-chat/v1/friends" => {
-            if let Ok(friends) = serde_json::from_value::<Vec<FriendDto>>(event.data) {
-                ctx.emit(LcuEvent::Friends(friends));
+            if ctx.friends_visible() {
+                if let Some(friends) = friend_snapshot(event.data) {
+                    ctx.emit(LcuEvent::Friends(friends));
+                } else {
+                    ctx.request_friends();
+                }
             }
         }
+        // A single presence event may be partial. Fetch one authoritative list
+        // for a burst, including deletions that carry no friend data.
+        u if u.starts_with("/lol-chat/v1/friends/") => ctx.request_friends(),
+        "/lol-chat/v1/session" | "/lol-chat/v1/connected" if !is_delete => ctx.request_friends(),
         "/lol-matchmaking/v1/ready-check" => {
             if is_delete || event.data.is_null() {
                 if let Ok(mut s) = ctx.safety.lock() {
@@ -385,8 +489,10 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
         }
         "/lol-champ-select/v1/session" => {
             if is_delete || event.data.is_null() {
+                observe_champ_timer(ctx, "");
                 ctx.emit(LcuEvent::ChampSelect(None));
             } else if let Ok(dto) = serde_json::from_value::<ChampSelectSessionDto>(event.data) {
+                observe_champ_timer(ctx, &dto.timer.phase);
                 ctx.emit(LcuEvent::ChampSelect(Some(dto)));
             }
         }
@@ -432,8 +538,15 @@ fn handle_wamp_event(ctx: &WorkerCtx, event: WampEvent) {
 }
 
 fn parse_patcher_value(val: &Value) -> Option<PatcherStatusDto> {
-    if let Ok(dto) = serde_json::from_value::<PatcherStatusDto>(val.clone()) {
-        return Some(dto);
+    if val
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|a| !a.eq_ignore_ascii_case("Idle"))
+    {
+        return Some(PatcherStatusDto::default());
+    }
+    if val.get("isUpToDate").is_some() || val.get("isStopped").is_some() {
+        return serde_json::from_value::<PatcherStatusDto>(val.clone()).ok();
     }
     // Fallback for Riot's `/patcher/v1/products/league_of_legends/state` shape.
     let action = val.get("action").and_then(Value::as_str)?;
@@ -582,22 +695,75 @@ impl RestClient {
     }
 }
 
+fn observe_champ_timer(ctx: &WorkerCtx, phase: &str) {
+    let changed = ctx.safety.lock().is_ok_and(|mut s| {
+        let previous = s.probe_at();
+        s.observe_champ_timer(phase);
+        s.probe_at() != previous
+    });
+    if changed {
+        let _ = ctx.internal_cmd_tx.send(LcuCommand::UxDeadlineChanged);
+    }
+}
+
 fn run_rest_worker(ctx: WorkerCtx, cmd_rx: Receiver<LcuCommand>) {
     let mut client = RestClient::new();
+    let mut status_check = None;
 
-    while let Ok(cmd) = cmd_rx.recv() {
+    loop {
+        // Wait on the command queue even during the short UX startup watch.
+        // Card selections and manual launches take priority over timed probes.
+        let deadline = ctx.safety.lock().ok().and_then(|s| s.probe_at())
+            .into_iter().chain(status_check).min();
+        let cmd = if let Some(deadline) = deadline {
+            match cmd_rx.recv_deadline(deadline) {
+                Ok(cmd) => cmd,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) if status_check == Some(deadline) => {
+                    status_check = None;
+                    if ctx.safety.lock().is_ok_and(|s| !s.gameflow.is_quit_locked()) {
+                        if let Some(lock) = ctx.current_lockfile() {
+                            refresh_ux(&ctx, &client, &lock);
+                        }
+                    }
+                    continue;
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    let phase = ctx.safety.lock().ok().and_then(|mut s| s.take_probe());
+                    if let (Some(phase), Some(lock)) = (phase, ctx.current_lockfile()) {
+                        execute_kill_ux(&ctx, &mut client, &lock, Some(phase));
+                    }
+                    continue;
+                }
+            }
+        } else if let Ok(cmd) = cmd_rx.recv() {
+            cmd
+        } else {
+            break;
+        };
         if matches!(cmd, LcuCommand::Shutdown) {
             ctx.shutdown.store(true, Ordering::SeqCst);
             break;
         }
+        let manual = matches!(cmd, LcuCommand::KillUx | LcuCommand::LaunchUx);
         handle_command(&ctx, &mut client, cmd);
+        if manual {
+            status_check = Some(Instant::now() + Duration::from_millis(1200));
+        }
     }
 }
 
 fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
+    // Clear before the GET so a newer presence update can queue one follow-up.
+    if matches!(cmd, LcuCommand::RefreshFriends) {
+        ctx.friends_pending.store(false, Ordering::Release);
+    }
     // Commands that do not require an active connection.
     match cmd {
         LcuCommand::SetLockfilePath(path) => {
+            if ctx.mock_only {
+                return;
+            }
             if let Ok(mut g) = ctx.lockfile_override.write() {
                 *g = path;
             }
@@ -606,9 +772,14 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
         }
         LcuCommand::SetAutoKillUx(enabled) => {
             let trigger_now = if let Ok(mut s) = ctx.safety.lock() {
+                if !enabled {
+                    s.reset_match_watch();
+                }
                 s.auto_kill_ux = enabled;
                 if enabled {
+                    s.manual_ux_open = false;
                     s.auto_kill_attempted = false;
+                    s.rearm_match_watch();
                 }
                 s.should_auto_kill_ux()
             } else {
@@ -616,7 +787,7 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
             };
             if trigger_now {
                 if let Some(lockfile) = ctx.current_lockfile() {
-                    execute_kill_ux(ctx, client, &lockfile);
+                    execute_kill_ux(ctx, client, &lockfile, None);
                 }
             }
             return;
@@ -635,7 +806,7 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
             handle_exit(ctx, client, action);
             return;
         }
-        LcuCommand::Shutdown => return,
+        LcuCommand::Shutdown | LcuCommand::UxDeadlineChanged => return,
         _ => {}
     }
 
@@ -645,18 +816,63 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
     };
 
     match cmd {
+        LcuCommand::RefreshUx => refresh_ux(ctx, client, &lockfile),
+        LcuCommand::RefreshQueues => refresh_queues(ctx, client, &lockfile),
+        LcuCommand::RefreshFriends => refresh_friends(ctx, client, &lockfile),
         LcuCommand::RefreshAll => refresh_all(ctx, client, &lockfile),
-        LcuCommand::KillUx => execute_kill_ux(ctx, client, &lockfile),
+        LcuCommand::KillUx => {
+            if let Ok(mut s) = ctx.safety.lock() {
+                s.manual_ux_open = false;
+            }
+            execute_kill_ux(ctx, client, &lockfile, None);
+        }
+        LcuCommand::AutoCloseUx => {
+            if ctx.safety.lock().is_ok_and(|s| s.should_auto_kill_ux()) {
+                execute_kill_ux(ctx, client, &lockfile, None);
+            }
+        }
+        LcuCommand::RefreshSearch => refresh_search(ctx, client, &lockfile),
+        LcuCommand::RefreshCards(game, action) => {
+            let cards = read_cards(client, &lockfile);
+            ctx.emit(LcuEvent::AramCards(game, action, cards));
+        }
+        LcuCommand::PickCard { game_id, action_id, champion_id } => {
+            let path = "/lol-champ-select/v1/session";
+            let Ok(Some(session)) = client.get_json::<ChampSelectSessionDto>(&lockfile, path) else {
+                ctx.emit_toast(true, "Şampiyon seçimi doğrulanamadı.");
+                return;
+            };
+            if session.card_pick() != Some((game_id, action_id)) {
+                ctx.emit(LcuEvent::ChampSelect(Some(session)));
+                ctx.emit_toast(true, "Kart seçimi sona erdi.");
+                return;
+            }
+            let cards = read_cards(client, &lockfile);
+            if !cards.contains(&champion_id) {
+                ctx.emit(LcuEvent::AramCards(game_id, action_id, cards));
+                ctx.emit_toast(true, "Kart artık seçilemiyor.");
+                return;
+            }
+            let result = client.patch_json(&lockfile, &format!("{path}/actions/{action_id}"),
+                &json!({"championId": champion_id, "completed": true}));
+            client.record_mutation();
+            check_status(ctx, result, "ARAM kart seçimi");
+            if let Ok(Some(updated)) = client.get_json::<ChampSelectSessionDto>(&lockfile, path) {
+                ctx.emit(LcuEvent::ChampSelect(Some(updated)));
+            }
+        }
+        LcuCommand::RefreshChampions => refresh_champions(ctx, client, &lockfile),
         LcuCommand::LaunchUx => {
             match client.post_empty(&lockfile, "/riotclient/launch-ux") {
                 Ok(status) if status < 400 => {
                     if let Ok(mut s) = ctx.safety.lock() {
-                        s.ux_state = UxState::Running;
+                        s.manual_ux_open = true;
+                        s.reset_match_watch();
                         // Keep UX open until user explicitly clicks KillUx or re-toggles AutoKillUx.
                         s.auto_kill_attempted = true;
                     }
-                    ctx.emit(LcuEvent::UxState(UxState::Running));
-                    ctx.emit_toast(false, "Orijinal Riot UX yeniden başlatıldı.");
+                    ctx.emit_toast(false, "Arayüzü açma isteği gönderildi.");
+                    refresh_ux(ctx, client, &lockfile);
                 }
                 Ok(status) => ctx.emit_toast(true, format!("launch-ux hatası: HTTP {status}")),
                 Err(e) => ctx.emit_toast(true, format!("launch-ux hatası: {e}")),
@@ -686,6 +902,10 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
             );
         }
         LcuCommand::InviteFriend(summoner_id) => {
+            if summoner_id == 0 {
+                ctx.emit_toast(true, "Bu arkadaş için davet kimliği bulunamadı.");
+                return;
+            }
             let body = json!([{ "toSummonerId": summoner_id }]);
             check_status(
                 ctx,
@@ -707,24 +927,31 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
                 "Sıra iptali",
             );
         }
-        LcuCommand::AcceptReadyCheck => {
-            let auto_enabled = ctx.safety.lock().map(|s| s.auto_accept).unwrap_or(false);
-            if auto_enabled {
+        LcuCommand::AcceptReadyCheck | LcuCommand::DeclineReadyCheck => {
+            let accept = matches!(cmd, LcuCommand::AcceptReadyCheck);
+            if accept && ctx.safety.lock().is_ok_and(|s| s.auto_accept) {
                 client.settle_delay(ctx);
             }
-            check_status(
-                ctx,
-                client.post_empty(&lockfile, "/lol-matchmaking/v1/ready-check/accept"),
-                "Maç kabulü",
-            );
+            // The original client may already have answered during the delay.
+            let path = "/lol-matchmaking/v1/ready-check";
+            match client.get_json::<ReadyCheckDto>(&lockfile, path) {
+                Ok(Some(rc)) if rc.pending() => {}
+                Ok(rc) => {
+                    ctx.emit(LcuEvent::ReadyCheck(rc));
+                    return;
+                }
+                Err(_) => {
+                    ctx.emit_toast(true, "Maç yanıtı doğrulanamadı. Tekrar dene.");
+                    return;
+                }
+            }
+            let action = if accept { "accept" } else { "decline" };
+            let result = client.post_empty(&lockfile, &format!("{path}/{action}"));
             client.record_mutation();
-        }
-        LcuCommand::DeclineReadyCheck => {
-            check_status(
-                ctx,
-                client.post_empty(&lockfile, "/lol-matchmaking/v1/ready-check/decline"),
-                "Maç reddi",
-            );
+            if let Ok(rc) = client.get_json::<ReadyCheckDto>(&lockfile, path) {
+                ctx.emit(LcuEvent::ReadyCheck(rc));
+            }
+            check_status(ctx, result, "Maç yanıtı");
         }
         LcuCommand::ChampSelectAction {
             action_id,
@@ -751,13 +978,31 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
                 "Büyü/Kostüm güncelleme",
             );
         }
-        LcuCommand::BenchSwap(champion_id) => {
-            let path = format!("/lol-champ-select/v1/session/bench/swap/{champion_id}");
-            check_status(ctx, client.post_empty(&lockfile, &path), "ARAM takas");
-        }
-        LcuCommand::RequestTrade(trade_id) => {
-            let path = format!("/lol-champ-select/v1/session/trades/{trade_id}/request");
-            check_status(ctx, client.post_empty(&lockfile, &path), "Takas isteği");
+        LcuCommand::BenchSwap(_) | LcuCommand::RequestTrade(_) => {
+            let session_path = "/lol-champ-select/v1/session";
+            let Ok(Some(session)) =
+                client.get_json::<ChampSelectSessionDto>(&lockfile, session_path)
+            else {
+                ctx.emit_toast(true, "Şampiyon seçimi doğrulanamadı.");
+                return;
+            };
+            let path = match cmd {
+                LcuCommand::BenchSwap(id) if session.can_swap_bench(id) => {
+                    format!("{session_path}/bench/swap/{id}")
+                }
+                LcuCommand::RequestTrade(id) if session.available_trade(id) => {
+                    format!("{session_path}/champion-swaps/{id}/request")
+                }
+                _ => {
+                    ctx.emit(LcuEvent::ChampSelect(Some(session)));
+                    ctx.emit_toast(true, "Takas artık mümkün değil. Liste güncellendi.");
+                    return;
+                }
+            };
+            check_status(ctx, client.post_empty(&lockfile, &path), "Takas");
+            if let Ok(updated) = client.get_json::<ChampSelectSessionDto>(&lockfile, session_path) {
+                ctx.emit(LcuEvent::ChampSelect(updated));
+            }
         }
         LcuCommand::SendChatMessage {
             conversation_id,
@@ -790,6 +1035,7 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
             );
         }
         LcuCommand::SetLockfilePath(_)
+        | LcuCommand::UxDeadlineChanged
         | LcuCommand::SetAutoKillUx(_)
         | LcuCommand::SetAutoAccept(_)
         | LcuCommand::SkipHonor
@@ -806,7 +1052,12 @@ fn check_status(ctx: &WorkerCtx, result: Result<u16, String>, label: &str) {
     }
 }
 
-fn execute_kill_ux(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo) {
+fn execute_kill_ux(
+    ctx: &WorkerCtx,
+    client: &mut RestClient,
+    lockfile: &LockfileInfo,
+    expected: Option<GameflowPhase>,
+) {
     let check = ctx
         .safety
         .lock()
@@ -822,15 +1073,36 @@ fn execute_kill_ux(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &Lockfile
         s.auto_kill_attempted = true;
     }
 
-    client.settle_delay(ctx);
+    // Countdown closes have already waited for the UX connection on the command queue.
+    if expected.is_none() {
+        client.settle_delay(ctx);
+    }
+    let login_ok = client
+        .get_json::<LoginSessionDto>(lockfile, "/lol-login/v1/session")
+        .is_ok_and(|login| login.is_some_and(|l| l.is_succeeded()));
+    if !login_ok
+        || !read_patcher(client, lockfile).is_some_and(|p| p.is_idle())
+        || !ctx.safety.lock().is_ok_and(|s| {
+            s.can_kill_ux().is_ok()
+                && expected
+                    .is_none_or(|phase| s.gameflow == phase && s.auto_kill_ux && !s.manual_ux_open)
+        })
+    {
+        ctx.emit_toast(
+            true,
+            "UX kapatma atlandı. Oturum, yama veya oyun aşaması değişti.",
+        );
+        return;
+    }
 
+    if ctx.shutdown.load(Ordering::Relaxed) || ctx.force_reconnect.load(Ordering::Relaxed) {
+        return;
+    }
+    client.record_mutation();
     match client.post_empty(lockfile, "/riotclient/kill-ux") {
         Ok(status) if status < 400 => {
-            if let Ok(mut s) = ctx.safety.lock() {
-                s.ux_state = UxState::Killed;
-            }
-            ctx.emit(LcuEvent::UxState(UxState::Killed));
-            ctx.emit_toast(false, "Riot Chromium UX kapatıldı (Headless mod aktif).");
+            ctx.emit_toast(false, "Arayüzü kapatma isteği gönderildi.");
+            refresh_ux(ctx, client, lockfile);
         }
         Ok(status) => ctx.emit_toast(true, format!("kill-ux başarısız: HTTP {status}")),
         Err(err) => ctx.emit_toast(true, format!("kill-ux hatası: {err}")),
@@ -842,7 +1114,6 @@ fn handle_exit(ctx: &WorkerCtx, client: &RestClient, action: ExitAction) {
         ExitAction::RestoreUxAndExit => {
             if let Some(lockfile) = ctx.current_lockfile() {
                 let _ = client.post_empty(&lockfile, "/riotclient/launch-ux");
-                ctx.emit(LcuEvent::UxState(UxState::Running));
             }
             ctx.emit(LcuEvent::ExitCompleted(action));
         }
@@ -878,15 +1149,90 @@ fn handle_exit(ctx: &WorkerCtx, client: &RestClient, action: ExitAction) {
     }
 }
 
-fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo) {
-    if let Ok(Some(login)) = client.get_json::<LoginSessionDto>(lockfile, "/lol-login/v1/session") {
-        if let Ok(mut s) = ctx.safety.lock() {
-            s.login = login.clone();
-        }
-        ctx.emit(LcuEvent::LoginSession(login));
+fn publish_ux(ctx: &WorkerCtx, data: &Value) {
+    let label = data
+        .get("state")
+        .unwrap_or(data)
+        .as_str()
+        .unwrap_or_default();
+    let state = if label.eq_ignore_ascii_case("Quit") {
+        UxState::Quit
+    } else if label.eq_ignore_ascii_case("ShowMain") {
+        UxState::ShowMain
+    } else if label.eq_ignore_ascii_case("MinimizeAll") {
+        UxState::MinimizeAll
+    } else if label.eq_ignore_ascii_case("Running") {
+        UxState::Running
+    } else if label.eq_ignore_ascii_case("Killed") {
+        UxState::Killed
+    } else {
+        UxState::Unknown
+    };
+    if let Ok(mut safety) = ctx.safety.lock() {
+        safety.ux_state = state;
     }
+    log::info!("LCU UX: {state:?}");
+    ctx.emit(LcuEvent::UxState(state));
+}
 
-    let patcher_opt = client
+fn refresh_ux(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+    let data = client
+        .get_raw_json(lockfile, "/riotclient/ux-state")
+        .ok()
+        .flatten()
+        .unwrap_or(Value::Null);
+    publish_ux(ctx, &data);
+}
+
+fn friend_snapshot(data: Value) -> Option<Vec<FriendDto>> {
+    let Value::Array(rows) = data else { return None };
+    let empty = rows.is_empty();
+    let friends: Vec<_> = rows.into_iter()
+        .filter_map(|row| serde_json::from_value::<FriendDto>(row).ok())
+        .collect();
+    (empty || !friends.is_empty()).then_some(friends)
+}
+
+fn refresh_friends(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+    if !ctx.friends_visible() {
+        return;
+    }
+    let snapshot = client.get_raw_json(lockfile, "/lol-chat/v1/friends")
+        .ok().flatten().and_then(friend_snapshot);
+    if ctx.friends_visible() && ctx.current_lockfile().as_ref() == Some(lockfile) {
+        ctx.emit(snapshot.map_or(LcuEvent::FriendsUnavailable, LcuEvent::Friends));
+    }
+}
+
+#[test]
+fn friend_snapshot_preserves_valid_rows_and_distinguishes_failure_from_empty() {
+    assert!(friend_snapshot(json!([])).unwrap().is_empty());
+    assert!(friend_snapshot(json!([null])).is_none());
+    assert!(friend_snapshot(json!({"name":"partial"})).is_none());
+    let rows = friend_snapshot(json!([null, {"gameName":"A","availability":"chat"}])).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_online());
+}
+
+fn refresh_queues(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+    // matchmaking-queues contains the full metadata catalog, including historical
+    // modes. Only queues contains live visibility, map and availability.
+    let Ok(Some(Value::Array(rows))) = client.get_raw_json(lockfile, "/lol-game-queues/v1/queues")
+    else {
+        ctx.emit_toast(true, "Kuyruk listesi alınamadı. Modları yenilemeyi dene.");
+        return;
+    };
+    let mut queues: Vec<_> = rows
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<unslop_proto::QueueDto>(v).ok())
+        .filter(|q| q.id > 0 && !q.is_custom && q.is_visible == Some(true) && q.available())
+        .collect();
+    queues.sort_by_key(|q| (q.map_id, q.game_select_category == "kVersusAI", q.id));
+    ctx.emit(LcuEvent::Queues(queues));
+}
+
+fn read_patcher(client: &RestClient, lockfile: &LockfileInfo) -> Option<PatcherStatusDto> {
+    client
         .get_raw_json(lockfile, "/lol-patcher/v1/status")
         .ok()
         .flatten()
@@ -897,8 +1243,79 @@ fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo
                 .ok()
                 .flatten()
                 .and_then(|v| parse_patcher_value(&v))
-        });
+        })
+}
 
+// Only the player's own small offer is a card list. Never show the full pick pool.
+fn read_cards(client: &RestClient, lockfile: &LockfileInfo) -> Vec<i32> {
+    for path in [
+        "/lol-lobby-team-builder/champ-select/v1/subset-champion-list",
+        "/lol-champ-select/v1/pickable-champion-ids",
+    ] {
+        let Ok(Some(data)) = client.get_raw_json(lockfile, path) else { continue };
+        let rows = data.get("subsetChampionIds").or_else(|| data.get("championIds")).unwrap_or(&data);
+        let Some(rows) = rows.as_array().filter(|rows| matches!(rows.len(), 2 | 3)) else { continue };
+        let mut cards = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(id) = row.get("championId").or_else(|| row.get("id")).unwrap_or(row)
+                .as_i64().and_then(|n| i32::try_from(n).ok()).filter(|id| *id > 0) {
+                if !cards.contains(&id) { cards.push(id); }
+            }
+        }
+        if cards.len() == rows.len() { return cards; }
+    }
+    Vec::new()
+}
+
+fn refresh_champions(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+    if ctx
+        .safety
+        .lock()
+        .is_ok_and(|s| s.gameflow == GameflowPhase::InProgress)
+    {
+        return;
+    }
+    match client.get_json::<Vec<unslop_proto::ChampionSummary>>(
+        lockfile,
+        "/lol-game-data/assets/v1/champion-summary.json",
+    ) {
+        Ok(Some(mut rows)) => {
+            rows.retain(|c| c.id > 0 && !c.name.trim().is_empty());
+            ctx.emit(LcuEvent::Champions(rows));
+        }
+        _ => ctx.emit_toast(
+            true,
+            "Şampiyon listesi alınamadı. Yerel liste kullanılıyor.",
+        ),
+    }
+}
+
+fn refresh_search(ctx: &WorkerCtx, client: &RestClient, lockfile: &LockfileInfo) {
+    if !ctx
+        .safety
+        .lock()
+        .is_ok_and(|s| s.gameflow == GameflowPhase::Matchmaking)
+    {
+        return;
+    }
+    if let Ok(Some(search)) =
+        client.get_json::<SearchStateDto>(lockfile, "/lol-matchmaking/v1/search")
+    {
+        ctx.emit(LcuEvent::SearchState(Some(search)));
+    }
+}
+
+fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo) {
+    refresh_ux(ctx, client, lockfile);
+    refresh_queues(ctx, client, lockfile);
+    if let Ok(Some(login)) = client.get_json::<LoginSessionDto>(lockfile, "/lol-login/v1/session") {
+        if let Ok(mut s) = ctx.safety.lock() {
+            s.login = login.clone();
+        }
+        ctx.emit(LcuEvent::LoginSession(login));
+    }
+
+    let patcher_opt = read_patcher(client, lockfile);
     if let Some(patcher) = patcher_opt {
         if let Ok(mut s) = ctx.safety.lock() {
             s.patcher = patcher.clone();
@@ -910,7 +1327,7 @@ fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo
         client.get_json::<GameflowPhase>(lockfile, "/lol-gameflow/v1/gameflow-phase")
     {
         if let Ok(mut s) = ctx.safety.lock() {
-            s.gameflow = phase;
+            s.transition(phase);
         }
         ctx.emit(LcuEvent::GameflowPhase(phase));
     }
@@ -918,14 +1335,9 @@ fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo
     if let Ok(lobby) = client.get_json::<LobbyDto>(lockfile, "/lol-lobby/v2/lobby") {
         ctx.emit(LcuEvent::Lobby(lobby));
     }
-    if let Ok(search) =
-        client.get_json::<SearchStateDto>(lockfile, "/lol-lobby/v2/lobby/matchmaking/search-state")
-    {
-        ctx.emit(LcuEvent::SearchState(search));
-    }
-    if let Ok(Some(friends)) = client.get_json::<Vec<FriendDto>>(lockfile, "/lol-chat/v1/friends") {
-        ctx.emit(LcuEvent::Friends(friends));
-    }
+    refresh_search(ctx, client, lockfile);
+    refresh_champions(ctx, client, lockfile);
+    refresh_friends(ctx, client, lockfile);
     if let Ok(Some(pages)) = client.get_json::<Vec<PerkPageDto>>(lockfile, "/lol-perks/v1/pages") {
         ctx.emit(LcuEvent::PerkPages(pages));
     }
@@ -935,6 +1347,9 @@ fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo
     if let Ok(cs) =
         client.get_json::<ChampSelectSessionDto>(lockfile, "/lol-champ-select/v1/session")
     {
+        if let Some(session) = &cs {
+            observe_champ_timer(ctx, &session.timer.phase);
+        }
         ctx.emit(LcuEvent::ChampSelect(cs));
     }
     if let Ok(ballot) = client.get_json::<HonorBallotDto>(lockfile, "/lol-honor-v2/v1/ballot") {
@@ -952,7 +1367,7 @@ fn refresh_all(ctx: &WorkerCtx, client: &mut RestClient, lockfile: &LockfileInfo
         .map(|s| s.should_auto_kill_ux())
         .unwrap_or(false);
     if should_auto_kill {
-        execute_kill_ux(ctx, client, lockfile);
+        execute_kill_ux(ctx, client, lockfile, None);
     }
 }
 
