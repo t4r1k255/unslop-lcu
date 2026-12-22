@@ -20,7 +20,7 @@ Maç sonrasında orijinal istemci kendiliğinden açılmış. İlk görüntüde 
 
 Unslop maç sonu tablosundaki değerler sıfır görünüyor. Gerçek maç değerleri ve hangi alanların eksik olduğu bilinmiyor.
 
-**Doğrulama** · İlk veri ile daha sonra tamamlanan istatistikleri karşılaştır. Eksik değer ile gerçek sıfır ayırt edilmeli. Maç sonu verisi hazır olduğunda tablo güncellenmeli.
+**Durum (22 Aralık):** `EogPlayerStatsDto` artık hem düz mock alanlarını hem Riot'un iç içe `stats` nesnesini (`CHAMPIONS_KILLED`, `NUM_DEATHS`, `ASSISTS`, `TOTAL_DAMAGE_DEALT_TO_CHAMPIONS`, `GOLD_EARNED`, `MINIONS_KILLED` + `NEUTRAL_MINIONS_KILLED`, `WIN`) ve `riotIdGameName`/`riotIdTagLine` bilgisini ayrıştırıyor. Canlı maç sonunda yeniden doğrulanmalı.
 
 ## 4. Erken UX kapanışından sonra açılış logosu ekranda kalıyor
 

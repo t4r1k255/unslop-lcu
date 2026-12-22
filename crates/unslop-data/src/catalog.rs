@@ -560,5 +560,6 @@ pub const SUMMONER_SPELLS: &[SummonerSpell] = &[
     SummonerSpell { id: 3, key: "SummonerExhaust", name: "Exhaust", name_tr: "Bitkinlik", color: [190, 134, 72] },
     SummonerSpell { id: 6, key: "SummonerHaste", name: "Ghost", name_tr: "Hayalet", color: [86, 178, 232] },
     SummonerSpell { id: 1, key: "SummonerBoost", name: "Cleanse", name_tr: "Arındır", color: [130, 218, 228] },
+    SummonerSpell { id: 13, key: "SummonerMana", name: "Clarity", name_tr: "Berraklık", color: [96, 172, 238] },
     SummonerSpell { id: 32, key: "SummonerSnowball", name: "Mark", name_tr: "İşaret", color: [128, 192, 240] },
 ];

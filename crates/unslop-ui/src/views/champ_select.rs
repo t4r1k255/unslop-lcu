@@ -14,6 +14,17 @@ use unslop_proto::{ChampSelectPlayerDto, LcuCommand, MySelectionUpdateDto};
 use crate::state::{AppState, RoleFilter};
 use crate::theme;
 
+/// Returns `true` only for summoner spells valid in the given mode.
+/// ARAM / Şamata (`is_aram == true`) excludes Smite (11) and Teleport (12);
+/// Summoner's Rift excludes Mark/Snowball (32) and Clarity (13).
+pub fn spell_allowed_for_mode(spell_id: i32, is_aram: bool) -> bool {
+    if is_aram {
+        !matches!(spell_id, 11 | 12)
+    } else {
+        !matches!(spell_id, 13 | 32)
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     // Top countdown strip & phase summary
     let (timer_phase, time_left_ms, total_ms) = state
@@ -157,13 +168,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
 
                     ui.separator();
 
-                    // Spells D & F
+                    // Spells D & F (filtered strictly to valid spells for this game mode)
+                    let is_aram = state.is_aram();
                     let spells: Vec<(i32, String)> = state
                         .catalog
                         .spells
                         .iter()
+                        .filter(|s| spell_allowed_for_mode(s.id, is_aram))
                         .map(|s| (s.id, s.name.clone()))
                         .collect();
+
+                    let prev_d = state.spell1_id;
+                    let prev_f = state.spell2_id;
 
                     ui.label(egui::RichText::new("D:").strong().color(theme::GOLD));
                     let d_label = state.catalog.spell_name(state.spell1_id).to_string();
@@ -198,6 +214,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                                 }
                             }
                         });
+
+                    if d_changed && state.spell1_id == state.spell2_id {
+                        state.spell2_id = prev_d;
+                    } else if f_changed && state.spell2_id == state.spell1_id {
+                        state.spell1_id = prev_f;
+                    }
 
                     if d_changed || f_changed {
                         state.send_command(LcuCommand::UpdateMySelection(MySelectionUpdateDto {
@@ -1085,5 +1107,22 @@ mod tests {
         for label in ["Ara:", "Kilitle", "Banla", "Hover", "Aatrox"] {
             assert!(!labels.contains(&label), "unexpected draft label: {label}");
         }
+    }
+
+    #[test]
+    fn summoner_spells_are_filtered_by_mode() {
+        // ARAM / Mayhem allows Snowball (32) & Clarity (13), excludes Smite (11) & TP (12).
+        assert!(spell_allowed_for_mode(4, true));
+        assert!(spell_allowed_for_mode(32, true));
+        assert!(spell_allowed_for_mode(13, true));
+        assert!(!spell_allowed_for_mode(11, true));
+        assert!(!spell_allowed_for_mode(12, true));
+
+        // Summoner's Rift excludes Snowball (32) & Clarity (13), allows Smite (11) & TP (12).
+        assert!(spell_allowed_for_mode(4, false));
+        assert!(spell_allowed_for_mode(11, false));
+        assert!(spell_allowed_for_mode(12, false));
+        assert!(!spell_allowed_for_mode(32, false));
+        assert!(!spell_allowed_for_mode(13, false));
     }
 }

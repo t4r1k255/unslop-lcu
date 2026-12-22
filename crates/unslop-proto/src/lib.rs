@@ -817,8 +817,8 @@ pub struct HonorSubmitDto {
     pub puuid: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EogPlayerStatsDto {
     pub summoner_id: u64,
     pub summoner_name: String,
@@ -832,6 +832,89 @@ pub struct EogPlayerStatsDto {
     pub gold_earned: i32,
     pub minions_killed: i32,
     pub win: bool,
+}
+
+impl<'de> Deserialize<'de> for EogPlayerStatsDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = Value::deserialize(deserializer)?;
+        let stats = row.get("stats").and_then(Value::as_object);
+        let i32_at = |top: &str, nested: &str| -> i32 {
+            row.get(top)
+                .and_then(Value::as_i64)
+                .or_else(|| stats.and_then(|s| s.get(nested)).and_then(Value::as_i64))
+                .unwrap_or(0) as i32
+        };
+        let summoner_name = row
+            .get("summonerName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let game_name = row
+                    .get("riotIdGameName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let tag = row
+                    .get("riotIdTagLine")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if !game_name.is_empty() && !tag.is_empty() {
+                    format!("{game_name}#{tag}")
+                } else {
+                    game_name.to_owned()
+                }
+            });
+        let minions_killed = row
+            .get("minionsKilled")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or_else(|| {
+                let lane = stats
+                    .and_then(|s| s.get("MINIONS_KILLED"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32;
+                let neutral = stats
+                    .and_then(|s| s.get("NEUTRAL_MINIONS_KILLED"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32;
+                lane + neutral
+            });
+        let win = row
+            .get("win")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                stats
+                    .and_then(|s| s.get("WIN"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|v| v == 1)
+            });
+        Ok(Self {
+            summoner_id: row
+                .get("summonerId")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            summoner_name,
+            champion_id: row.get("championId").and_then(Value::as_i64).unwrap_or(0) as i32,
+            champion_name: row
+                .get("championName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            team_id: row.get("teamId").and_then(Value::as_i64).unwrap_or(0) as i32,
+            kills: i32_at("kills", "CHAMPIONS_KILLED"),
+            deaths: i32_at("deaths", "NUM_DEATHS"),
+            assists: i32_at("assists", "ASSISTS"),
+            total_damage_to_champions: i32_at(
+                "totalDamageToChampions",
+                "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS",
+            ),
+            gold_earned: i32_at("goldEarned", "GOLD_EARNED"),
+            minions_killed,
+            win,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1012,6 +1095,57 @@ mod tests {
         assert_eq!(rows[1].display_name(), "B");
         assert_eq!(rows[1].summoner_id, 0);
         assert_eq!(rows[2].summoner_id, 0);
+    }
+
+    #[test]
+    fn eog_player_stats_parses_live_nested_and_flat_shapes() {
+        let live: EogPlayerStatsDto = serde_json::from_value(serde_json::json!({
+            "summonerId": 77,
+            "riotIdGameName": "Tester",
+            "riotIdTagLine": "EUW",
+            "championId": 145,
+            "championName": "Kai'Sa",
+            "teamId": 100,
+            "stats": {
+                "CHAMPIONS_KILLED": 12,
+                "NUM_DEATHS": 3,
+                "ASSISTS": 9,
+                "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": 28450,
+                "GOLD_EARNED": 14200,
+                "MINIONS_KILLED": 150,
+                "NEUTRAL_MINIONS_KILLED": 22,
+                "WIN": 1
+            }
+        }))
+        .expect("live EOG shape");
+        assert_eq!(live.summoner_name, "Tester#EUW");
+        assert_eq!(live.kills, 12);
+        assert_eq!(live.deaths, 3);
+        assert_eq!(live.assists, 9);
+        assert_eq!(live.total_damage_to_champions, 28450);
+        assert_eq!(live.gold_earned, 14200);
+        assert_eq!(live.minions_killed, 172);
+        assert!(live.win);
+
+        let flat: EogPlayerStatsDto = serde_json::from_value(serde_json::json!({
+            "summonerId": 1,
+            "summonerName": "MockPlayer",
+            "championId": 103,
+            "championName": "Ahri",
+            "teamId": 200,
+            "kills": 5,
+            "deaths": 4,
+            "assists": 11,
+            "totalDamageToChampions": 19000,
+            "goldEarned": 11000,
+            "minionsKilled": 60,
+            "win": false
+        }))
+        .expect("flat mock EOG shape");
+        assert_eq!(flat.summoner_name, "MockPlayer");
+        assert_eq!(flat.kills, 5);
+        assert_eq!(flat.minions_killed, 60);
+        assert!(!flat.win);
     }
 
     #[test]
