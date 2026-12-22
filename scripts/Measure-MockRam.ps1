@@ -1,6 +1,9 @@
 param(
     [Parameter(Mandatory)] [string] $MockExe,
-    [Parameter(Mandatory)] [string] $UiExe
+    [Parameter(Mandatory)] [string] $UiExe,
+    [ValidateSet('mock-lcu', 'unslop-service')] [string] $ServiceProcessName = 'mock-lcu',
+    [ValidateSet(450, 2400)] [int] $QueueId = 2400,
+    [ValidateSet('--mock-lockfile', '--service-lockfile')] [string] $UiFlag = '--mock-lockfile'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,48 +14,54 @@ $mockProcess = $null
 $uiProcess = $null
 $fields = @()
 
+$scenarioArg = if ($ServiceProcessName -eq 'unslop-service') {
+    $s = if ($QueueId -eq 450) { 'aram' } else { 'mayhem' }
+    " --scenario $s"
+} else {
+    ''
+}
+
 try {
-    $mockProcess = Start-Process -FilePath $mockPath -ArgumentList "--lockfile `"$mockLockfile`" --port 0" -WindowStyle Hidden -PassThru
+    $mockProcess = Start-Process -FilePath $mockPath -ArgumentList "--lockfile `"$mockLockfile`" --port 0$scenarioArg" -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
-        if ($mockProcess.HasExited) { throw 'Mock server exited during startup.' }
+        if ($mockProcess.HasExited) { throw 'Service process exited during startup.' }
         if (Test-Path -LiteralPath $mockLockfile) {
             $lockfileContent = [string](Get-Content -LiteralPath $mockLockfile -Raw)
             $fields = $lockfileContent.Trim().Split(':')
-            if ($fields.Count -eq 5 -and $fields[0] -eq 'mock-lcu' -and $fields[1] -eq $mockProcess.Id) { break }
+            if ($fields.Count -eq 5 -and $fields[0] -eq $ServiceProcessName -and $fields[1] -eq $mockProcess.Id) { break }
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    if ($fields.Count -ne 5 -or $fields[0] -ne 'mock-lcu' -or $fields[1] -ne $mockProcess.Id) {
-        throw 'The benchmark mock lockfile could not be verified.'
+    if ($fields.Count -ne 5 -or $fields[0] -ne $ServiceProcessName -or $fields[1] -eq '' -or $fields[1] -ne $mockProcess.Id) {
+        throw "The benchmark discovery lockfile for $ServiceProcessName could not be verified."
     }
     $mockPort = [uint16] $fields[2]
-    if ($mockPort -eq 0) { throw 'The mock server did not bind a port.' }
+    if ($mockPort -eq 0) { throw 'The service did not bind a port.' }
 
-    $uiProcess = Start-Process -FilePath $uiPath -ArgumentList "--mock-lockfile `"$mockLockfile`"" -WindowStyle Normal -PassThru
+    $uiProcess = Start-Process -FilePath $uiPath -ArgumentList "$UiFlag `"$mockLockfile`"" -WindowStyle Normal -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
         $uiProcess.Refresh()
         if ($uiProcess.HasExited) { throw 'Unslop exited during startup.' }
-        if ($uiProcess.MainWindowTitle -like '*Mock*') { break }
+        if ($uiProcess.MainWindowTitle -ne '') { break }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    if ($uiProcess.MainWindowTitle -notlike '*Mock*') { throw 'The Unslop mock window did not open.' }
+    if ($uiProcess.MainWindowTitle -eq '') { throw 'The Unslop window did not open.' }
 
     $mockBase = "https://127.0.0.1:$mockPort"
     $phaseUrl = "$mockBase/__mock/advance"
     $mockUser = "riot:$($fields[3])"
-    # Requests only target the disposable loopback mock identified above.
-    $lobby = '{"queueId":2400}' | & curl.exe --disable --noproxy '*' --insecure --silent --show-error --fail --max-time 5 --user $mockUser --header 'Content-Type: application/json' --data-binary '@-' "$mockBase/lol-lobby/v2/lobby"
-    if ($LASTEXITCODE -ne 0 -or ($lobby | ConvertFrom-Json).gameConfig.queueId -ne 2400) { throw 'The ARAM Mayhem mock lobby was not created.' }
+    $lobby = "{`"queueId`":$QueueId}" | & curl.exe --disable --noproxy '*' --insecure --silent --show-error --fail --max-time 5 --user $mockUser --header 'Content-Type: application/json' --data-binary '@-' "$mockBase/lol-lobby/v2/lobby"
+    if ($LASTEXITCODE -ne 0 -or ($lobby | ConvertFrom-Json).gameConfig.queueId -ne $QueueId) { throw "The queue $QueueId lobby was not created." }
     foreach ($phase in @('Lobby', 'Matchmaking', 'ReadyCheck', 'ChampSelect', 'GameStart', 'InProgress', 'WaitingForStats', 'PreEndOfGame', 'EndOfGame')) {
         if ($phase -eq 'ChampSelect') {
             & curl.exe --disable --noproxy '*' --insecure --silent --show-error --fail --max-time 5 --user $mockUser --request POST "$mockBase/lol-matchmaking/v1/ready-check/accept" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'The mock ready check was not accepted.' }
+            if ($LASTEXITCODE -ne 0) { throw 'The ready check was not accepted.' }
         }
-        if ($phase -ne 'Lobby') {
+        if ($phase -ne 'Lobby' -and ($phase -ne 'ChampSelect' -or $ServiceProcessName -eq 'mock-lcu')) {
             $response = & curl.exe --disable --noproxy '*' --insecure --silent --show-error --fail --max-time 5 --user $mockUser --request POST $phaseUrl
-            if ($LASTEXITCODE -ne 0 -or ($response | ConvertFrom-Json) -ne $phase) { throw "Mock did not enter $phase." }
+            if ($LASTEXITCODE -ne 0 -or ($response | ConvertFrom-Json) -ne $phase) { throw "Service did not enter $phase." }
         }
 
         foreach ($sampleIndex in 1..8) {
@@ -61,6 +70,8 @@ try {
             $mockProcess.Refresh()
             if ($uiProcess.HasExited -or $mockProcess.HasExited) { throw "A benchmark process exited during $phase." }
             [pscustomobject]@{
+                QueueId = $QueueId
+                Service = $ServiceProcessName
                 Phase = $phase
                 Sample = $sampleIndex
                 UiWorkingSetMiB = [math]::Round($uiProcess.WorkingSet64 / 1MB, 2)

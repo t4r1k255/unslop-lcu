@@ -449,6 +449,10 @@ pub struct AppState {
     pub exit_requested: bool,
     pub toast: Option<(bool, String)>,
 
+    // Service snapshot tracking
+    pub service_instance_id: Option<String>,
+    pub service_revision: u64,
+
     // Data Catalog & Worker Channels
     pub rune_store: Option<RuneStore>,
     pub last_auto_pushed_champ_id: Option<i32>,
@@ -514,6 +518,8 @@ impl AppState {
             show_exit_modal: false,
             exit_requested: false,
             toast: None,
+            service_instance_id: None,
+            service_revision: 0,
             rune_store: None,
             last_auto_pushed_champ_id: None,
             catalog,
@@ -658,6 +664,62 @@ impl AppState {
                 self.connected = true;
                 self.connection_status = format!("Bağlı (:{})", info.port);
                 self.lockfile_info = Some(info);
+            }
+            LcuEvent::ServiceSnapshot(env) => {
+                // Defensive reset before applying authoritative snapshot so stale
+                // state from any previous instance cannot leak across reconnects.
+                self.lobby = None;
+                self.search_state = None;
+                self.ready_check = None;
+                self.champ_select = None;
+                self.aram_cards.clear();
+                self.cards_requested = None;
+                self.honor_ballot = None;
+                self.end_of_game = None;
+                self.selected_champion_id = None;
+                self.selected_skin_id = 0;
+
+                self.service_instance_id = Some(env.instance_id);
+                self.service_revision = env.revision;
+
+                let st = env.state;
+                self.phase = st.phase;
+                if let Some(ref lobby) = st.lobby {
+                    let q = QueueId::from_i32(lobby.game_config.queue_id);
+                    if q != QueueId::Custom {
+                        self.selected_queue = q;
+                    }
+                }
+                self.lobby = st.lobby;
+                self.search_state = st.search_state;
+                self.ready_check = st.ready_check;
+                if !st.queues.is_empty() {
+                    self.queues = Some(st.queues);
+                }
+                if !st.friends.is_empty() {
+                    self.friends = st.friends;
+                    self.friends_loaded = true;
+                }
+                self.rune_editor.lcu_pages = st.perk_pages;
+                self.honor_ballot = st.honor_ballot;
+                self.end_of_game = st.end_of_game;
+                if let Some((_, _, cards)) = st.aram_cards {
+                    self.aram_cards = cards;
+                }
+                if let Some(ref cs) = st.champ_select {
+                    if let Some(local) = cs.local_player() {
+                        if local.champion_id > 0 {
+                            self.selected_champion_id = Some(local.champion_id);
+                            self.selected_skin_id = local.selected_skin_id;
+                        }
+                    }
+                }
+                self.champ_select = st.champ_select;
+                if self.phase == GameflowPhase::InProgress {
+                    self.enter_in_progress_sleep();
+                } else {
+                    crate::memory::trim_working_set();
+                }
             }
             LcuEvent::LoginSession(session) => {
                 self.login_session = session;
@@ -874,13 +936,18 @@ impl AppState {
         }
     }
 
-    /// Release GPU Micro-Atlas texture handle immediately when entering `InProgress`.
+    /// Release GPU Micro-Atlas texture handle and shrink transient buffers on `InProgress`.
     pub fn enter_in_progress_sleep(&mut self) {
         self.atlas_uvs.clear();
+        self.atlas_uvs.shrink_to_fit();
+        if self.chat_messages.capacity() > 64 {
+            self.chat_messages.shrink_to_fit();
+        }
         if self.atlas_texture.is_some() {
             log::info!("InProgress: dropping Micro-Atlas texture handle for zero-resource sleep");
             self.atlas_texture = None;
         }
+        crate::memory::trim_working_set();
     }
 
     /// Lazily load or build the single `512x512` `RGBA8` Micro-Atlas texture (`32x32` tiles)

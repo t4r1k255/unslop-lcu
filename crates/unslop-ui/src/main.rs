@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod memory;
 mod state;
 mod theme;
 mod views;
@@ -16,12 +17,16 @@ use state::AppState;
 enum Connection {
     League(Option<PathBuf>),
     Mock(PathBuf),
+    Service(PathBuf),
+    EmbeddedService(unslop_service::QueueScenario),
 }
 
 struct UnslopApp {
     cards_on_top: bool,
     mock_only: bool,
+    initial_trim_done: bool,
     state: AppState,
+    _embedded_service: Option<unslop_service::ServiceServer>,
     _lcu: unslop_lcu::LcuHandle,
 }
 
@@ -32,15 +37,40 @@ impl UnslopApp {
         let wakeup: unslop_lcu::WakeupCallback = std::sync::Arc::new(move || {
             ctx_clone.request_repaint();
         });
-        let (lcu, lockfile_path, mock_only) = match connection {
-            Connection::League(path) => {
-                (unslop_lcu::LcuHandle::start(path.clone(), wakeup), path, false)
-            }
+        let (lcu, lockfile_path, mock_only, embedded_service) = match connection {
+            Connection::League(path) => (
+                unslop_lcu::LcuHandle::start(path.clone(), wakeup),
+                path,
+                false,
+                None,
+            ),
             Connection::Mock(path) => (
                 unslop_lcu::LcuHandle::start_mock(path.clone(), wakeup),
                 Some(path),
                 true,
+                None,
             ),
+            Connection::Service(path) => (
+                unslop_lcu::LcuHandle::start_service(path.clone(), wakeup),
+                Some(path),
+                true,
+                None,
+            ),
+            Connection::EmbeddedService(scenario) => {
+                let lockfile = std::env::temp_dir().join(format!(
+                    "unslop-embedded-{}.lockfile",
+                    std::process::id()
+                ));
+                let server = unslop_service::ServiceServer::start(unslop_service::ServiceConfig {
+                    lockfile_path: lockfile.clone(),
+                    state_path: None,
+                    port: 0,
+                    scenario,
+                })
+                .expect("failed to start embedded unslop-service");
+                let handle = unslop_lcu::LcuHandle::start_service(lockfile.clone(), wakeup);
+                (handle, Some(lockfile), true, Some(server))
+            }
         };
         let mut state = AppState::new(
             lockfile_path,
@@ -48,24 +78,26 @@ impl UnslopApp {
             Some(lcu.events().clone()),
         );
         if mock_only {
-            state.auto_kill_ux = true;
+            state.auto_kill_ux = false;
         } else {
             unslop_lcu::install_panic_ux_restore_hook(lcu.active_lockfile());
             state.attach_live_stores();
         }
         Self {
             state,
+            _embedded_service: embedded_service,
             _lcu: lcu,
             cards_on_top: false,
             mock_only,
+            initial_trim_done: false,
         }
     }
 }
 
 impl eframe::App for UnslopApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
-        // Bound egui's font atlas width even on GPUs advertising 16K textures.
-        input.max_texture_side = Some(input.max_texture_side.unwrap_or(2048).min(2048));
+        // Bound egui's font/staging atlas width aggressively to minimize VRAM/RAM.
+        input.max_texture_side = Some(input.max_texture_side.unwrap_or(1024).min(1024));
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -80,7 +112,12 @@ impl eframe::App for UnslopApp {
         }
 
         // Process any incoming LCU worker events.
+        let prev_phase = self.state.phase;
         self.state.drain_events();
+        if !self.initial_trim_done || self.state.phase != prev_phase {
+            self.initial_trim_done = true;
+            memory::trim_working_set();
+        }
 
         // ARAM uses only the assigned champion and text-only bench.
         if self.state.show_champion_picker() {
@@ -185,26 +222,33 @@ fn parse_connection() -> Result<Connection, &'static str> {
     let mut args = std::env::args().skip(1);
     let mut selected = None;
     while let Some(arg) = args.next() {
-        let (flag, inline_path) = match arg.split_once('=') {
-            Some((flag, path)) => (flag, Some(path)),
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((flag, val)) => (flag, Some(val)),
             None => (arg.as_str(), None),
         };
-        if !matches!(flag, "--lockfile" | "--mock-lockfile") {
-            return Err("Bilinmeyen seçenek. --lockfile veya --mock-lockfile kullanın.");
+        if !matches!(
+            flag,
+            "--lockfile" | "--mock-lockfile" | "--service-lockfile" | "--embedded-service"
+        ) {
+            return Err("Bilinmeyen seçenek. --lockfile, --mock-lockfile, --service-lockfile veya --embedded-service aram|mayhem kullanın.");
         }
         if selected.is_some() {
-            return Err("Yalnız bir lockfile seçeneği kullanılabilir.");
+            return Err("Yalnız bir bağlantı seçeneği kullanılabilir.");
         }
-        let path = inline_path
+        let val = inline_val
             .map(str::to_owned)
             .or_else(|| args.next())
-            .filter(|path| !path.is_empty() && !path.starts_with("--"))
-            .map(PathBuf::from)
-            .ok_or("Lockfile yolu eksik.")?;
-        selected = Some(if flag == "--mock-lockfile" {
-            Connection::Mock(path)
-        } else {
-            Connection::League(Some(path))
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or("Seçenek değeri eksik.")?;
+        selected = Some(match flag {
+            "--mock-lockfile" => Connection::Mock(PathBuf::from(val)),
+            "--service-lockfile" => Connection::Service(PathBuf::from(val)),
+            "--embedded-service" => {
+                let scenario = unslop_service::QueueScenario::from_cli(&val)
+                    .ok_or("--embedded-service için aram veya mayhem kullanın.")?;
+                Connection::EmbeddedService(scenario)
+            }
+            _ => Connection::League(Some(PathBuf::from(val))),
         });
     }
     Ok(selected.unwrap_or(Connection::League(None)))
@@ -219,14 +263,19 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    let title = if matches!(&connection, Connection::Mock(_)) {
-        "Unslop LCU — Mock"
-    } else {
-        "Unslop LCU"
+    let title = match &connection {
+        Connection::Mock(_) => "Unslop LCU — Mock",
+        Connection::Service(_) => "Unslop LCU — Service",
+        Connection::EmbeddedService(_) => "Unslop LCU — Embedded",
+        Connection::League(_) => "Unslop LCU",
     };
     log::info!("starting {title}");
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
+        persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 700.0])
             .with_min_inner_size([900.0, 600.0])

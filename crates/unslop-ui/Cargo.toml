@@ -18,3 +18,4 @@ serde_json.workspace = true
 unslop-data.workspace = true
 unslop-lcu.workspace = true
 unslop-proto.workspace = true
+unslop-service.workspace = true

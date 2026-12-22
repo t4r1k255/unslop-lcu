@@ -3034,6 +3034,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "unslop-service"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "crossbeam-channel",
+ "httparse",
+ "log",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tungstenite",
+ "unslop-lcu",
+ "unslop-proto",
+ "ureq",
+]
+
+[[package]]
 name = "unslop-ui"
 version = "0.1.0"
 dependencies = [
@@ -3046,6 +3066,7 @@ dependencies = [
  "unslop-data",
  "unslop-lcu",
  "unslop-proto",
+ "unslop-service",
 ]
 
 [[package]]

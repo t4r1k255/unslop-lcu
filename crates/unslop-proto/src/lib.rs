@@ -104,7 +104,7 @@ pub enum WampEventType {
     Unknown,
 }
 
-/// Decoded WAMP 1.0 event payload (`[8, "OnJsonApiEvent", { uri, eventType, data }]`).
+/// Decoded WAMP 1.0 event payload (`[8, "OnJsonApiEvent", { uri, eventType, data, instanceId?, revision? }]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WampEvent {
@@ -112,6 +112,10 @@ pub struct WampEvent {
     pub event_type: WampEventType,
     #[serde(default)]
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 /// WAMP 1.0 subscribe frame for all LCU JSON API events.
@@ -125,9 +129,30 @@ pub fn encode_wamp_event(uri: &str, event_type: WampEventType, data: &Value) -> 
         uri: uri.to_string(),
         event_type,
         data: data.clone(),
+        instance_id: None,
+        revision: None,
     };
     serde_json::to_string(&(8u8, "OnJsonApiEvent", payload))
         .expect("serializing WAMP frame cannot fail")
+}
+
+/// Encode a WAMP 1.0 event frame tagged with `unslop-service` instance & revision.
+pub fn encode_service_wamp_event(
+    uri: &str,
+    event_type: WampEventType,
+    data: &Value,
+    instance_id: &str,
+    revision: u64,
+) -> String {
+    let payload = WampEvent {
+        uri: uri.to_string(),
+        event_type,
+        data: data.clone(),
+        instance_id: Some(instance_id.to_string()),
+        revision: Some(revision),
+    };
+    serde_json::to_string(&(8u8, "OnJsonApiEvent", payload))
+        .expect("serializing service WAMP frame cannot fail")
 }
 
 /// Parse an incoming WAMP 1.0 text frame.
@@ -828,6 +853,36 @@ pub struct EndOfGameStatsDto {
 }
 
 // ---------------------------------------------------------------------------
+// Standalone `unslop-service` Snapshot + Revision Protocol
+// ---------------------------------------------------------------------------
+
+/// Authoritative full state returned by `GET /unslop-service/v1/snapshot`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServiceSnapshotState {
+    pub phase: GameflowPhase,
+    pub lobby: Option<LobbyDto>,
+    pub search_state: Option<SearchStateDto>,
+    pub ready_check: Option<ReadyCheckDto>,
+    pub champ_select: Option<ChampSelectSessionDto>,
+    pub aram_cards: Option<(u64, i64, Vec<i32>)>,
+    pub queues: Vec<QueueDto>,
+    pub friends: Vec<FriendDto>,
+    pub perk_pages: Vec<PerkPageDto>,
+    pub honor_ballot: Option<HonorBallotDto>,
+    pub end_of_game: Option<EndOfGameStatsDto>,
+}
+
+/// Envelope returned by `GET /unslop-service/v1/snapshot`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServiceSnapshotEnvelope {
+    pub instance_id: String,
+    pub revision: u64,
+    pub state: ServiceSnapshotState,
+}
+
+// ---------------------------------------------------------------------------
 // Worker Channel Contracts (`unslop-ui` <-> `unslop-lcu`)
 // ---------------------------------------------------------------------------
 
@@ -858,6 +913,8 @@ pub enum LcuCommand {
     LaunchUx,
     /// Create a lobby for the given queue.
     CreateLobby(QueueId),
+    /// Leave the current lobby (`DELETE /lol-lobby/v2/lobby`).
+    LeaveLobby,
     /// Update primary/secondary position preferences in lobby.
     SetPositionPreferences {
         first: PositionPref,
@@ -911,6 +968,7 @@ pub enum LcuCommand {
 pub enum LcuEvent {
     Disconnected(String),
     Connected(LockfileInfo),
+    ServiceSnapshot(ServiceSnapshotEnvelope),
     LoginSession(LoginSessionDto),
     PatcherStatus(PatcherStatusDto),
     UxState(UxState),
@@ -954,6 +1012,28 @@ mod tests {
         assert_eq!(rows[1].display_name(), "B");
         assert_eq!(rows[1].summoner_id, 0);
         assert_eq!(rows[2].summoner_id, 0);
+    }
+
+    #[test]
+    fn service_wamp_event_preserves_instance_and_revision() {
+        let data = serde_json::json!("ReadyCheck");
+        let frame = encode_service_wamp_event(
+            "/lol-gameflow/v1/gameflow-phase",
+            WampEventType::Update,
+            &data,
+            "inst-abc",
+            42,
+        );
+        let parsed = parse_wamp_event(&frame).expect("valid frame").expect("event");
+        assert_eq!(parsed.instance_id.as_deref(), Some("inst-abc"));
+        assert_eq!(parsed.revision, Some(42));
+        assert_eq!(parsed.data, data);
+
+        // Legacy frames without instance/revision continue to parse as None.
+        let legacy = encode_wamp_event("/lol-gameflow/v1/gameflow-phase", WampEventType::Update, &data);
+        let parsed_legacy = parse_wamp_event(&legacy).expect("valid").expect("event");
+        assert_eq!(parsed_legacy.instance_id, None);
+        assert_eq!(parsed_legacy.revision, None);
     }
 
     #[test]

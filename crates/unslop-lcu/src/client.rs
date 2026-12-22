@@ -22,7 +22,7 @@ use unslop_proto::{
     parse_wamp_event, wamp_subscribe_frame, ChampSelectSessionDto, ChatMessageDto,
     EndOfGameStatsDto, ExitAction, FriendDto, GameflowPhase, HonorBallotDto, LcuCommand, LcuEvent,
     LobbyDto, LockfileInfo, LoginSessionDto, PatcherStatusDto, PerkPageDto, ReadyCheckDto,
-    RuneTemplate, SearchStateDto, UxState, WampEvent, WampEventType,
+    RuneTemplate, SearchStateDto, ServiceSnapshotEnvelope, UxState, WampEvent, WampEventType,
 };
 
 use crate::discovery::{discover_lockfile, read_lockfile_from_path};
@@ -66,20 +66,33 @@ pub struct LcuHandle {
     _rest_thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionMode {
+    League,
+    MockOnly,
+    ServiceOnly,
+}
+
 impl LcuHandle {
     /// Start both background OS threads immediately.
     pub fn start(initial_lockfile: Option<PathBuf>, wakeup: WakeupCallback) -> Self {
-        Self::start_workers(initial_lockfile, false, wakeup)
+        Self::start_workers(initial_lockfile, ConnectionMode::League, wakeup)
     }
 
     /// Connect only to the designated synthetic server, including after reconnects.
     pub fn start_mock(lockfile_path: PathBuf, wakeup: WakeupCallback) -> Self {
-        Self::start_workers(Some(lockfile_path), true, wakeup)
+        Self::start_workers(Some(lockfile_path), ConnectionMode::MockOnly, wakeup)
+    }
+
+    /// Connect only to a standalone `unslop-service` discovery file, enabling
+    /// snapshot + monotonic revision buffering and regression resync.
+    pub fn start_service(lockfile_path: PathBuf, wakeup: WakeupCallback) -> Self {
+        Self::start_workers(Some(lockfile_path), ConnectionMode::ServiceOnly, wakeup)
     }
 
     fn start_workers(
         initial_lockfile: Option<PathBuf>,
-        mock_only: bool,
+        mode: ConnectionMode,
         wakeup: WakeupCallback,
     ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<LcuCommand>();
@@ -93,7 +106,7 @@ impl LcuHandle {
         let friends_pending = Arc::new(AtomicBool::new(false));
 
         let ws_ctx = WorkerCtx {
-            mock_only,
+            mode,
             friends_pending: Arc::clone(&friends_pending),
             active_lockfile: Arc::clone(&active_lockfile),
             lockfile_override: Arc::clone(&lockfile_override),
@@ -106,7 +119,7 @@ impl LcuHandle {
         };
 
         let rest_ctx = WorkerCtx {
-            mock_only,
+            mode,
             friends_pending,
             active_lockfile: Arc::clone(&active_lockfile),
             lockfile_override,
@@ -168,7 +181,7 @@ impl Drop for LcuHandle {
 
 #[derive(Clone)]
 struct WorkerCtx {
-    mock_only: bool,
+    mode: ConnectionMode,
     friends_pending: Arc<AtomicBool>,
     active_lockfile: Arc<RwLock<Option<LockfileInfo>>>,
     lockfile_override: Arc<RwLock<Option<PathBuf>>>,
@@ -252,20 +265,23 @@ fn run_ws_listener(ctx: WorkerCtx) {
         ctx.force_reconnect.store(false, Ordering::Relaxed);
 
         let override_path = ctx.current_override();
-        let discovered = if ctx.mock_only {
-            override_path.and_then(|path| {
+        let discovered = match ctx.mode {
+            ConnectionMode::MockOnly => override_path.and_then(|path| {
                 let info = read_lockfile_from_path(&path).ok()?;
                 (info.process_name == "mock-lcu").then_some((path, info))
-            })
-        } else {
-            discover_lockfile(override_path.as_deref())
+            }),
+            ConnectionMode::ServiceOnly => override_path.and_then(|path| {
+                let info = read_lockfile_from_path(&path).ok()?;
+                (info.process_name == "unslop-service").then_some((path, info))
+            }),
+            ConnectionMode::League => discover_lockfile(override_path.as_deref()),
         };
         let Some((path, lockfile)) = discovered else {
             ctx.set_active_lockfile(None);
-            let msg = if ctx.mock_only {
-                "Mock LCU lockfile bekleniyor..."
-            } else {
-                "Lockfile bulunamadı — League Client bekleniyor..."
+            let msg = match ctx.mode {
+                ConnectionMode::MockOnly => "Mock LCU lockfile bekleniyor...",
+                ConnectionMode::ServiceOnly => "unslop-service bekleniyor...",
+                ConnectionMode::League => "Lockfile bulunamadı — League Client bekleniyor...",
             }
             .to_string();
             if last_disconnected_msg.as_deref() != Some(&msg) {
@@ -309,14 +325,54 @@ fn run_ws_listener(ctx: WorkerCtx) {
             continue;
         }
 
-        // Populate initial snapshots on the keep-alive REST thread.
-        let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshAll);
+        // Populate initial snapshots:
+        // - `ServiceOnly` subscribes FIRST, buffers WAMP frames during snapshot fetch,
+        //   then replays only newer revisions for the active `instance_id`.
+        // - `League` / `MockOnly` uses the existing `RefreshAll` path.
+        let mut active_instance_id: Option<String> = None;
+        let mut last_revision: u64 = 0;
+        let mut seen_uris_at_rev: Vec<String> = Vec::new();
+        let snapshot_client = (ctx.mode == ConnectionMode::ServiceOnly).then(RestClient::new);
+
+        if let Some(ref sc) = snapshot_client {
+            let mut buffered = Vec::new();
+            // Drain any frame that arrived right after subscribing.
+            while let Ok(Message::Text(text)) = socket.read() {
+                if let Ok(Some(ev)) = parse_wamp_event(text.as_str()) {
+                    buffered.push(ev);
+                }
+            }
+            if let Ok(Some(snap)) =
+                sc.get_json::<ServiceSnapshotEnvelope>(&lockfile, "/unslop-service/v1/snapshot")
+            {
+                if let Ok(mut s) = ctx.safety.lock() {
+                    s.gameflow = snap.state.phase;
+                }
+                active_instance_id = Some(snap.instance_id.clone());
+                last_revision = snap.revision;
+                ctx.emit(LcuEvent::ServiceSnapshot(snap));
+
+                buffered.sort_by_key(|ev| ev.revision.unwrap_or(0));
+                for ev in buffered {
+                    if let (Some(ref inst), Some(rev)) = (&ev.instance_id, ev.revision) {
+                        if active_instance_id.as_deref() == Some(inst.as_str()) && rev > last_revision {
+                            last_revision = rev;
+                            handle_wamp_event(&ctx, ev);
+                        }
+                    }
+                }
+            } else {
+                let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshAll);
+            }
+        } else {
+            let _ = ctx.internal_cmd_tx.send(LcuCommand::RefreshAll);
+        }
         let mut last_search = Instant::now();
 
         loop {
             // A quiet WAMP feed can omit search updates. Reuse the socket wakeup
             // for a sparse snapshot only while actually matchmaking.
-            if last_search.elapsed() >= Duration::from_secs(3) {
+            if ctx.mode != ConnectionMode::ServiceOnly && last_search.elapsed() >= Duration::from_secs(3) {
                 last_search = Instant::now();
                 if ctx
                     .safety
@@ -336,6 +392,44 @@ fn run_ws_listener(ctx: WorkerCtx) {
                     Ok(Some(event)) => {
                         if event.uri == "/lol-matchmaking/v1/search" {
                             last_search = Instant::now();
+                        }
+                        if let Some(ref sc) = snapshot_client {
+                            if let (Some(ref inst), Some(rev)) = (&event.instance_id, event.revision) {
+                                match active_instance_id.as_deref() {
+                                    Some(active) if active != inst.as_str() => {
+                                        // Stale event from a previous service instance — drop it.
+                                        continue;
+                                    }
+                                    Some(_) if rev == last_revision => {
+                                        if seen_uris_at_rev.iter().any(|u| u == &event.uri) {
+                                            continue;
+                                        }
+                                        seen_uris_at_rev.push(event.uri.clone());
+                                    }
+                                    Some(_) if rev < last_revision => {
+                                        // Same-instance revision regression: defensive reset + fresh snapshot.
+                                        if let Ok(Some(snap)) = sc.get_json::<ServiceSnapshotEnvelope>(
+                                            &lockfile,
+                                            "/unslop-service/v1/snapshot",
+                                        ) {
+                                            if let Ok(mut s) = ctx.safety.lock() {
+                                                s.gameflow = snap.state.phase;
+                                            }
+                                            active_instance_id = Some(snap.instance_id.clone());
+                                            last_revision = snap.revision;
+                                            seen_uris_at_rev.clear();
+                                            ctx.emit(LcuEvent::ServiceSnapshot(snap));
+                                        }
+                                        continue;
+                                    }
+                                    _ => {
+                                        active_instance_id.get_or_insert_with(|| inst.clone());
+                                        last_revision = rev;
+                                        seen_uris_at_rev.clear();
+                                        seen_uris_at_rev.push(event.uri.clone());
+                                    }
+                                }
+                            }
                         }
                         handle_wamp_event(&ctx, event);
                     }
@@ -761,7 +855,7 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
     // Commands that do not require an active connection.
     match cmd {
         LcuCommand::SetLockfilePath(path) => {
-            if ctx.mock_only {
+            if ctx.mode != ConnectionMode::League {
                 return;
             }
             if let Ok(mut g) = ctx.lockfile_override.write() {
@@ -884,6 +978,13 @@ fn handle_command(ctx: &WorkerCtx, client: &mut RestClient, cmd: LcuCommand) {
                 ctx,
                 client.post_json(&lockfile, "/lol-lobby/v2/lobby", &body),
                 "Lobi oluşturma",
+            );
+        }
+        LcuCommand::LeaveLobby => {
+            check_status(
+                ctx,
+                client.delete(&lockfile, "/lol-lobby/v2/lobby"),
+                "Lobiden ayrılma",
             );
         }
         LcuCommand::SetPositionPreferences { first, second } => {

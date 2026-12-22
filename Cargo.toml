@@ -4,6 +4,7 @@ members = [
     "crates/unslop-proto",
     "crates/unslop-lcu",
     "crates/unslop-data",
+    "crates/unslop-service",
     "crates/unslop-ui",
     "crates/mock-lcu",
 ]
@@ -17,6 +18,7 @@ license = "MIT"
 unslop-proto = { path = "crates/unslop-proto" }
 unslop-lcu = { path = "crates/unslop-lcu" }
 unslop-data = { path = "crates/unslop-data" }
+unslop-service = { path = "crates/unslop-service" }
 mock-lcu = { path = "crates/mock-lcu" }
 
 serde = { version = "1.0", features = ["derive"] }

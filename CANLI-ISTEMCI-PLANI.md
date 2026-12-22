@@ -8,7 +8,15 @@
 
 ## Durum
 
-`crates/unslop-service` henüz depoda yok. Yeni servis için kod, test sonucu, bellek ölçümü veya canlı doğrulama yok. Mevcut testler eski `mock-lcu` akışını kapsıyor. **113,28 MiB** yalnızca eski Unslop + `mock-lcu` ikilisinin sentetik ARAM Mayhem referansı. 200 MiB kabulü için yeni servis `MockBackend` ile ayağa kalktıktan sonra iki kuyruk yeniden ölçülecek.
+- **Aşama A (`crates/unslop-service`) tamamlandı:** `Backend` arayüzü, `MockBackend` (Normal ARAM `450` ve ARAM Mayhem `2400`), `instance_id` + artan `revision` + `GET /unslop-service/v1/snapshot`, atomik temp+rename kalıcılık (zamanlayıcı hariç, açılışta komut tekrar oynatılmaz), `unslop-lcu` içinde tamponlu snapshot/revision gerileme kurtarması (`start_service`), `unslop-ui` içinde `--service-lockfile` ve tek-proses `--embedded-service aram|mayhem` desteği eklendi.
+- **Kabul testleri geçti:** `crates/unslop-service/tests/acceptance.rs` (4/4): ARAM `450` tam akış, Mayhem `2400` kart doğrulaması, yeniden başlatma kalıcılığı, eski `instance_id` yoksayma ve aynı örnekte `revision` gerilemesinde snapshot resync.
+- **RAM minimizasyonu uygulandı (Windows ölçümü bekleniyor):**
+  - `unslop-ui` ve `unslop-service` içinde yalnızca kendi sürecine uygulanan Win32 `SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0)` bellek kırpma (harici süreç erişimi sıfır).
+  - `NativeOptions`: `depth_buffer: 0`, `stencil_buffer: 0`, `multisampling: 0`, `persist_window: false`, `max_texture_side <= 1024`.
+  - `InProgress` fazında GPU doku boşaltma + `atlas_uvs` / `chat_messages` `shrink_to_fit()`.
+  - Tek-proses `--embedded-service aram|mayhem` modu (ikinci süreç ek yükünü kaldırır).
+  - `scripts/Measure-MockRam.ps1` hem `mock-lcu.exe` hem `unslop-service.exe` (`450` ve `2400`) ölçebilecek şekilde genelleştirildi.
+- **113,28 MiB** yalnızca eski Unslop + `mock-lcu` sentetik ARAM Mayhem referansıdır; yeni Windows MSVC/GNU ölçümü Windows tarafında yeniden alınmalıdır. **Canlı `LeagueClient.exe`'siz eşleştirme** hâlâ Aşama 0A doğrulamasına bağlıdır.
 
 ## Alınan kararlar
 
